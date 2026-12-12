@@ -106,9 +106,31 @@ export const DetailsView: React.FC<DetailsViewProps> = ({
       initial={{ opacity: 0, y: 8 }}
       animate={{ opacity: 1, y: 0 }}
       transition={{ duration: 0.22, ease: [0.16, 1, 0.3, 1] }}
-      className="relative overflow-x-hidden"
+      className="relative w-full overflow-x-hidden"
     >
-      <div className="max-w-7xl mx-auto space-y-5">
+      {/* =========================================================
+          EDGE-TO-EDGE RECTANGULAR VIDEO PLAYER (FLUSH UNDER TOP BAR)
+      ========================================================= */}
+      <section aria-label="Video Player" className="w-full">
+        <VideoPlayer
+          item={item}
+          autoPlay={Boolean(autoPlayInitial) || true}
+          selectedTrackIndex={0}
+          reloadKey={0}
+          isCompleted={isCompleted}
+          hasProgress={hasProgress}
+          isAdmin={isAdmin}
+          onOpenAdminStudio={onOpenAdminStudio}
+          onMarkWatched={() => onMarkWatched(item)}
+          onPlaybackProgress={(pct, remMins) => {
+            if (onUpdateProgress) {
+              onUpdateProgress(1, 1, pct, remMins);
+            }
+          }}
+        />
+      </section>
+
+      <div className="max-w-7xl mx-auto px-3 sm:px-5 lg:px-6 pt-4 sm:pt-5 space-y-5">
         {/* ADMIN UNPUBLISHED DRAFT PREVIEW BAR */}
         {isPreviewDraft && (
           <div className="rounded-2xl bg-[#1A1429] border border-[#B892FF]/50 p-3.5 sm:p-4 flex flex-wrap items-center justify-between gap-3 shadow-2xl relative z-40">
@@ -162,26 +184,6 @@ export const DetailsView: React.FC<DetailsViewProps> = ({
             </div>
           </div>
         )}
-
-        {/* =========================================================
-            PURE DOMINANT VIDEO PLAYER SUBJECT (ZERO TOP BUTTON CLUTTER)
-        ========================================================= */}
-        <section aria-label="Video Player" className="w-full">
-          <VideoPlayer
-            item={item}
-            autoPlay={Boolean(autoPlayInitial) || true}
-            selectedTrackIndex={0}
-            reloadKey={0}
-            isCompleted={isCompleted}
-            hasProgress={hasProgress}
-            onMarkWatched={() => onMarkWatched(item)}
-            onPlaybackProgress={(pct, remMins) => {
-              if (onUpdateProgress) {
-                onUpdateProgress(1, 1, pct, remMins);
-              }
-            }}
-          />
-        </section>
 
         {/* =========================================================
             MOVIE INFO & ACTIONS BELOW THE PLAYER

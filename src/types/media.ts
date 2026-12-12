@@ -39,6 +39,38 @@ export interface PersonCredit {
   personId?: number;
 }
 
+export interface DubbedAudioTrack {
+  langCode: string;
+  langName: string;
+  nativeLabel: string;
+  qualityBadge: string;
+  sourceProvider: string;
+  streamUrl: string;
+  backupUrls?: string[];
+  verifiedOnWeb?: boolean;
+}
+
+export type DirectVideoFormat = 'hls' | 'mp4' | 'webm' | 'mkv' | 'ogv' | 'auto';
+
+export interface DirectStreamQuality {
+  label: string;
+  url: string;
+  format?: DirectVideoFormat;
+}
+
+export interface DirectAudioSource {
+  langCode: string;
+  label: string;
+  nativeLabel?: string;
+  url: string;
+}
+
+export interface DirectSubtitleTrack {
+  langCode: string;
+  label: string;
+  url: string;
+}
+
 export interface MediaItem {
   id: string;
   tmdbId: number;
@@ -55,6 +87,13 @@ export interface MediaItem {
   cast: string[];
   credits?: PersonCredit[];
   creditsJson?: string;
+  dubbedTracks?: DubbedAudioTrack[];
+  dubbedAudioJson?: string;
+  directStreamUrl?: string;
+  directQualities?: DirectStreamQuality[];
+  directAudioSources?: DirectAudioSource[];
+  directSubtitles?: DirectSubtitleTrack[];
+  directStreamConfigJson?: string;
   posterUrl: string;
   backdropUrl: string;
   cinesrcEmbedUrl?: string;

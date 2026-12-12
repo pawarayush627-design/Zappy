@@ -712,7 +712,7 @@ export default function App() {
 
       const items: MediaItem[] = validDocs.map((docSnap) => {
         const data = docSnap.data();
-        const fingerprint = `${data.title || ''}|${data.tmdbId || ''}|${data.posterUrl || ''}|${data.backdropUrl || ''}|${data.featured || ''}|${data.heroAddedAtMs || ''}|${typeof data.creditsJson === 'string' ? data.creditsJson.length : 0}`;
+        const fingerprint = `${data.title || ''}|${data.tmdbId || ''}|${data.posterUrl || ''}|${data.backdropUrl || ''}|${data.featured || ''}|${data.heroAddedAtMs || ''}|${typeof data.creditsJson === 'string' ? data.creditsJson.length : 0}|${data.directStreamUrl || ''}|${typeof data.directStreamConfigJson === 'string' ? data.directStreamConfigJson.length : 0}`;
         const cachedDoc = PARSED_DOC_CACHE.get(docSnap.id);
         if (cachedDoc && cachedDoc.fingerprint === fingerprint) {
           return cachedDoc.item;
@@ -726,6 +726,44 @@ export default function App() {
             if (Array.isArray(parsed)) parsedCredits = parsed;
           } catch {
             parsedCredits = [];
+          }
+        }
+        let parsedDubbedTracks = undefined;
+        if (
+          typeof data.dubbedAudioJson === 'string' &&
+          data.dubbedAudioJson.trim() &&
+          data.dubbedAudioJson !== '[]'
+        ) {
+          try {
+            const parsedDubs = JSON.parse(data.dubbedAudioJson);
+            if (Array.isArray(parsedDubs) && parsedDubs.length > 0) {
+              parsedDubbedTracks = parsedDubs;
+            }
+          } catch {
+            parsedDubbedTracks = undefined;
+          }
+        }
+        let parsedDirectQualities = undefined;
+        let parsedDirectAudioSources = undefined;
+        let parsedDirectSubtitles = undefined;
+        if (
+          typeof data.directStreamConfigJson === 'string' &&
+          data.directStreamConfigJson.trim() &&
+          data.directStreamConfigJson !== '{}'
+        ) {
+          try {
+            const cfg = JSON.parse(data.directStreamConfigJson);
+            if (Array.isArray(cfg?.qualities) && cfg.qualities.length > 0) {
+              parsedDirectQualities = cfg.qualities;
+            }
+            if (Array.isArray(cfg?.audioSources) && cfg.audioSources.length > 0) {
+              parsedDirectAudioSources = cfg.audioSources;
+            }
+            if (Array.isArray(cfg?.subtitles) && cfg.subtitles.length > 0) {
+              parsedDirectSubtitles = cfg.subtitles;
+            }
+          } catch {
+            // ignore malformed JSON
           }
         }
         const cleanTagline =
@@ -790,6 +828,22 @@ export default function App() {
           credits: parsedCredits,
           creditsJson:
             typeof data.creditsJson === 'string' ? data.creditsJson : '[]',
+          dubbedTracks: parsedDubbedTracks,
+          dubbedAudioJson:
+            typeof data.dubbedAudioJson === 'string'
+              ? data.dubbedAudioJson
+              : undefined,
+          directStreamUrl:
+            typeof data.directStreamUrl === 'string' && data.directStreamUrl.trim()
+              ? data.directStreamUrl.trim()
+              : undefined,
+          directQualities: parsedDirectQualities,
+          directAudioSources: parsedDirectAudioSources,
+          directSubtitles: parsedDirectSubtitles,
+          directStreamConfigJson:
+            typeof data.directStreamConfigJson === 'string'
+              ? data.directStreamConfigJson
+              : undefined,
           posterUrl: String(data.posterUrl || ''),
           backdropUrl: String(data.backdropUrl || data.posterUrl || ''),
           cinesrcEmbedUrl: normalizedVidlyUrl,
@@ -3036,7 +3090,13 @@ export default function App() {
       </AnimatePresence>
 
       {/* MAIN PAGE CONTENT */}
-      <main className="flex-1 max-w-7xl w-full mx-auto px-3 sm:px-5 lg:px-6 pt-2 sm:pt-3 pb-6 space-y-6 sm:space-y-8">
+      <main
+        className={
+          activeView === 'details' && selectedMedia
+            ? 'flex-1 w-full pb-6'
+            : 'flex-1 max-w-7xl w-full mx-auto px-3 sm:px-5 lg:px-6 pt-2 sm:pt-3 pb-6 space-y-6 sm:space-y-8'
+        }
+      >
         {activeView === 'legal' ? (
           <LegalDocumentPage
             section={activeLegalSection}

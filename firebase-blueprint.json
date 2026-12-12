@@ -94,6 +94,14 @@
           "minLength": 1,
           "maxLength": 1024
         },
+        "directStreamUrl": {
+          "type": "string",
+          "maxLength": 2048
+        },
+        "directStreamConfigJson": {
+          "type": "string",
+          "maxLength": 24000
+        },
         "justWatchUrl": {
           "type": "string",
           "maxLength": 1024

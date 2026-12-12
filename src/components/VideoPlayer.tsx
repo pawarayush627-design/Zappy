@@ -1,33 +1,5 @@
-import React, { useState, useRef, useEffect } from 'react';
-import {
-  Play,
-  Loader2,
-} from 'lucide-react';
-import { MediaItem } from '../types/media';
-
-export interface StreamTrackOption {
-  id: string;
-  label: string;
-  buildUrl: (tmdbId: number) => string;
-}
-
-export const STREAM_TRACKS: StreamTrackOption[] = [
-  {
-    id: 'vidly',
-    label: 'Server 1 (Vidly 4K)',
-    buildUrl: (tmdbId) => `https://vidly.pro/movie/${tmdbId}`,
-  },
-  {
-    id: 'vidlink',
-    label: 'Server 2 (VidLink HD)',
-    buildUrl: (tmdbId) => `https://vidlink.pro/movie/${tmdbId}`,
-  },
-  {
-    id: 'embedmaster',
-    label: 'Server 3 (Backup)',
-    buildUrl: (tmdbId) => `https://embedmaster.link/movie/${tmdbId}`,
-  },
-];
+import React, { useState, useEffect, useMemo } from 'react';
+import { MediaItem, DubbedAudioTrack } from '../types/media';
 
 interface VideoPlayerProps {
   item: MediaItem;
@@ -36,164 +8,188 @@ interface VideoPlayerProps {
   reloadKey?: number;
   isCompleted?: boolean;
   hasProgress?: boolean;
+  isAdmin?: boolean;
+  onOpenAdminStudio?: (item: MediaItem) => void;
   onClose?: () => void;
   onMarkWatched?: () => void;
-  onWatchComplete?: (item: MediaItem) => void;
-  onPlaybackProgress?: (
-    progressPercent: number,
-    remainingMinutes: number,
-    seasonNumber?: number,
-    episodeNumber?: number
-  ) => void;
+  onWatchComplete?: () => void;
+  onPlaybackProgress?: (progressPercent: number, remainingMinutes: number) => void;
   onWatchProgress?: (
-    item: MediaItem,
-    seasonNumber: number,
-    episodeNumber: number,
-    progressPercent?: number,
-    remainingMinutes?: number
+    season: number,
+    episode: number,
+    progressPercent: number,
+    remainingMinutes: number
   ) => void;
 }
 
-/**
- * Builds the Vidly.pro embed URL for a Movie using the numeric TMDb ID.
- */
-export function buildVidlyEmbedUrl(
-  item: MediaItem,
-  trackIndex = 0
-): string {
+export interface StreamTrackOption {
+  id: string;
+  label: string;
+  shortLabel: string;
+  quality: string;
+  buildUrl: (tmdbId: number) => string;
+}
+
+export const STREAM_TRACKS: StreamTrackOption[] = [
+  {
+    id: 'vidly',
+    label: 'Vidly',
+    shortLabel: 'Vidly',
+    quality: '4K UHD',
+    buildUrl: (tmdbId) => `https://vidly.pro/movie/${tmdbId}`,
+  },
+];
+
+export function extractValidTmdbId(item: MediaItem): number {
   const numMatch = (item.cinesrcEmbedUrl || '').match(
-    /(?:movie|tv|series|show)\/(\d+)/i
+    /\/movie\/(\d+)(?:[/?#]|$)/i
   );
-  const rawTmdb =
-    Number(item.tmdbId) || (numMatch?.[1] ? Number(numMatch[1]) : 0);
-  const tmdb = rawTmdb > 0 && rawTmdb !== 10000 ? rawTmdb : 157336;
-  const track = STREAM_TRACKS[trackIndex] || STREAM_TRACKS[0];
-  return track.buildUrl(tmdb);
+  if (numMatch && Number(numMatch[1]) > 0) {
+    return Number(numMatch[1]);
+  }
+  const direct = Number(item.tmdbId);
+  if (Number.isFinite(direct) && direct > 0) {
+    return Math.floor(direct);
+  }
+  const idMatch = String(item.id || '').match(/(\d{2,9})/);
+  if (idMatch && Number(idMatch[1]) > 0) {
+    return Number(idMatch[1]);
+  }
+  return 0;
+}
+
+export function buildDefaultDubbedTracksForItem(
+  item: MediaItem
+): DubbedAudioTrack[] {
+  const tmdb = extractValidTmdbId(item);
+  if (!tmdb) return [];
+  const vidlyUrl = `https://vidly.pro/movie/${tmdb}`;
+  return [
+    {
+      langCode: 'en',
+      langName: 'Original / Multi-Audio',
+      nativeLabel: 'Vidly',
+      qualityBadge: '4K UHD',
+      sourceProvider: 'Vidly',
+      streamUrl: vidlyUrl,
+      backupUrls: [],
+      verifiedOnWeb: true,
+    },
+  ];
+}
+
+export function buildVidlyEmbedUrl(item: MediaItem, _trackIndex = 0): string {
+  const tmdb = extractValidTmdbId(item);
+  if (!tmdb) return '';
+  return `https://vidly.pro/movie/${tmdb}`;
 }
 
 export const VideoPlayer: React.FC<VideoPlayerProps> = ({
   item,
-  autoPlay = true,
-  selectedTrackIndex = 0,
   reloadKey = 0,
-  isCompleted = false,
-  onMarkWatched,
   onWatchComplete,
   onPlaybackProgress,
   onWatchProgress,
 }) => {
-  const containerRef = useRef<HTMLDivElement>(null);
+  const [isLoading, setIsLoading] = useState(true);
 
-  const [isStreamActive, setIsStreamActive] = useState<boolean>(autoPlay);
-  const [iframeLoaded, setIframeLoaded] = useState<boolean>(false);
-  const [markedWatched, setMarkedWatched] = useState<boolean>(isCompleted);
-  const elapsedSecondsRef = useRef<number>(0);
+  const tmdbId = useMemo(() => extractValidTmdbId(item), [item]);
+  const embedUrl = useMemo(
+    () => (tmdbId > 0 ? `https://vidly.pro/movie/${tmdbId}` : ''),
+    [tmdbId]
+  );
 
-  const embedUrl = buildVidlyEmbedUrl(item, selectedTrackIndex);
+  const combinedReloadKey = `${tmdbId}-${reloadKey}`;
 
   useEffect(() => {
-    setIframeLoaded(false);
-    setMarkedWatched(isCompleted);
-    elapsedSecondsRef.current = 0;
-    if (autoPlay) {
-      setIsStreamActive(true);
+    if (!embedUrl) {
+      setIsLoading(false);
+      return;
     }
-  }, [item.id, item.tmdbId, autoPlay, selectedTrackIndex, reloadKey, isCompleted]);
+    setIsLoading(true);
+    const safetyTimer = window.setTimeout(() => {
+      setIsLoading(false);
+    }, 3500);
+    return () => window.clearTimeout(safetyTimer);
+  }, [embedUrl, combinedReloadKey]);
 
   useEffect(() => {
-    const t = setTimeout(() => {
-      setIframeLoaded(true);
-    }, 3000);
-    return () => clearTimeout(t);
-  }, [embedUrl, reloadKey]);
+    if (!embedUrl) return;
+    const totalMinutes =
+      item.durationMinutes && item.durationMinutes > 0
+        ? item.durationMinutes
+        : 120;
+    let elapsedSeconds = 0;
+    let completedFired = false;
 
-  useEffect(() => {
-    if (!isStreamActive) return;
-
-    const totalMinutes = Math.max(15, item.durationMinutes || 110);
-    const totalSeconds = totalMinutes * 60;
-
-    onWatchProgress?.(item, 1, 1);
-
-    const interval = setInterval(() => {
-      elapsedSecondsRef.current += 10;
-      const simulatedElapsed = elapsedSecondsRef.current * 4;
+    const interval = window.setInterval(() => {
+      elapsedSeconds += 15;
       const pct = Math.min(
         98,
-        Math.max(4, Math.round((simulatedElapsed / totalSeconds) * 100))
+        Math.max(1, Math.round((elapsedSeconds / (totalMinutes * 60)) * 100))
       );
-      const remainingMins = Math.max(
+      const remMins = Math.max(
         1,
-        Math.round(((100 - pct) / 100) * totalMinutes)
+        Math.round(totalMinutes - elapsedSeconds / 60)
       );
+      onPlaybackProgress?.(pct, remMins);
+      onWatchProgress?.(1, 1, pct, remMins);
 
-      onWatchProgress?.(item, 1, 1, pct, remainingMins);
-      onPlaybackProgress?.(pct, remainingMins, 1, 1);
-
-      if (pct >= 95 && !markedWatched) {
-        setMarkedWatched(true);
-        onWatchComplete?.(item);
-        onMarkWatched?.();
+      if (!completedFired && pct >= 90) {
+        completedFired = true;
+        onWatchComplete?.();
       }
-    }, 10000);
+    }, 15000);
 
-    return () => clearInterval(interval);
+    return () => window.clearInterval(interval);
   }, [
-    item,
-    isStreamActive,
-    markedWatched,
-    onWatchProgress,
+    embedUrl,
+    item.durationMinutes,
     onPlaybackProgress,
+    onWatchProgress,
     onWatchComplete,
-    onMarkWatched,
   ]);
 
   return (
-    <div
-      ref={containerRef}
-      className="relative w-full aspect-video min-h-[250px] sm:min-h-[440px] lg:min-h-[560px] rounded-xl overflow-hidden bg-black border border-[#232632] shadow-2xl select-none"
-    >
-      {!isStreamActive ? (
-        <div
-          onClick={() => {
-            setIsStreamActive(true);
-            onWatchProgress?.(item, 1, 1);
-          }}
-          className="relative w-full h-full flex items-center justify-center cursor-pointer group"
-        >
-          <img
-            src={item.backdropUrl || item.posterUrl}
-            alt={item.title}
-            referrerPolicy="no-referrer"
-            className="absolute inset-0 w-full h-full object-cover transition-transform duration-500 group-hover:scale-[1.02]"
+    <div className="relative w-full aspect-video max-h-[76vh] bg-black overflow-hidden rounded-none">
+      {embedUrl ? (
+        <>
+          <iframe
+            key={combinedReloadKey}
+            src={embedUrl}
+            title={item.title}
+            onLoad={() => setIsLoading(false)}
+            allowFullScreen
+            allow="autoplay; fullscreen; encrypted-media; picture-in-picture; accelerometer; gyroscope"
+            referrerPolicy="origin"
+            className="absolute inset-0 w-full h-full border-0 bg-black"
           />
-          <div className="absolute inset-0 bg-black/35 group-hover:bg-black/25 transition-colors" />
 
-          <div className="relative z-10 w-16 h-16 sm:w-20 sm:h-20 rounded-full bg-gradient-to-r from-[#FFB800] via-[#FF5A36] to-[#FF168B] text-white flex items-center justify-center shadow-2xl transition-transform duration-200 group-hover:scale-110">
-            <Play className="w-7 h-7 sm:w-8 sm:h-8 fill-current ml-1" />
-          </div>
-        </div>
-      ) : (
-        <div className="relative w-full h-full bg-black">
-          {!iframeLoaded && (
-            <div className="absolute inset-0 z-10 flex flex-col items-center justify-center bg-[#08090D] gap-3 pointer-events-none">
-              <Loader2 className="w-9 h-9 text-[#FFB800] animate-spin" />
-              <p className="text-xs sm:text-sm text-white font-medium">
-                Loading {item.title}...
-              </p>
+          {isLoading && (
+            <div className="pointer-events-none absolute inset-0 z-20 flex flex-col items-center justify-center bg-[#08090D]/90 transition-opacity duration-300">
+              {item.backdropUrl && (
+                <img
+                  src={item.backdropUrl}
+                  alt=""
+                  referrerPolicy="no-referrer"
+                  className="absolute inset-0 w-full h-full object-cover opacity-20 blur-sm"
+                />
+              )}
+              <div className="relative z-10 flex flex-col items-center gap-3 px-6 text-center">
+                <div className="w-10 h-10 rounded-full border-2 border-[#FFB800]/25 border-t-[#FFB800] animate-spin" />
+                <p className="text-xs sm:text-sm font-semibold text-white/90 tracking-wide">
+                  Loading {item.title}...
+                </p>
+              </div>
             </div>
           )}
-
-          <iframe
-            key={`${embedUrl}-${reloadKey}`}
-            src={embedUrl}
-            title={`${item.title} Video Stream`}
-            className="w-full h-full border-0 bg-black"
-            allow="accelerometer; autoplay; encrypted-media; gyroscope; picture-in-picture; fullscreen"
-            allowFullScreen
-            referrerPolicy="origin"
-            onLoad={() => setIframeLoaded(true)}
-          />
+        </>
+      ) : (
+        <div className="absolute inset-0 flex flex-col items-center justify-center p-6 text-center bg-[#0B0C11]">
+          <p className="text-sm font-bold text-white">Stream Unavailable</p>
+          <p className="text-xs text-[#A7A9B4] mt-1 max-w-md">
+            This title does not have a valid TMDB ID linked for Vidly playback.
+          </p>
         </div>
       )}
     </div>

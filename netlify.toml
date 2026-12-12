@@ -43,6 +43,16 @@
   status = 200
 
 [[redirects]]
+  from = "/api/tmdb/extract"
+  to = "/.netlify/functions/tmdb-extract"
+  status = 200
+
+[[redirects]]
+  from = "/api/tmdb/discover-by-date"
+  to = "/.netlify/functions/tmdb-discover-by-date"
+  status = 200
+
+[[redirects]]
   from = "/*"
   to = "/index.html"
   status = 200

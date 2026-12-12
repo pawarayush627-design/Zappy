@@ -6,10 +6,8 @@ import {
   Plus,
   Trash2,
   Film,
-  Sparkles,
   CheckCircle2,
   AlertTriangle,
-  Wand2,
   Loader2,
   LogIn,
   Image as ImageIcon,
@@ -22,14 +20,14 @@ import {
   Clock,
   Eye,
   ExternalLink,
-  Layers,
   Database,
   Copy,
   FileText,
   Save,
-  Smartphone,
   Upload,
-  Download,
+  Hash,
+  Calendar,
+  Link2,
 } from 'lucide-react';
 import { User } from 'firebase/auth';
 import {
@@ -55,6 +53,10 @@ import {
   ACTIVE_FIREBASE_PROJECT_ID,
 } from '../firebase';
 import {
+  DirectAudioSource,
+  DirectStreamQuality,
+  DirectSubtitleTrack,
+  DubbedAudioTrack,
   Genre,
   MediaItem,
   PersonCredit,
@@ -66,7 +68,10 @@ import {
   createPosterDataUri,
   createBackdropDataUri,
 } from '../utils/artworkGenerator';
-import { VideoPlayer } from './VideoPlayer';
+import {
+  VideoPlayer,
+  buildDefaultDubbedTracksForItem,
+} from './VideoPlayer';
 import {
   LegalPagesConfig,
   LegalPageContent,
@@ -276,6 +281,62 @@ export function parseOrBuildCineSrcUrl(
   };
 }
 
+/**
+ * Parses up to 500 TMDB Movie IDs from line-separated, comma-separated,
+ * space-separated, or mixed input (also extracts IDs from themoviedb.org/vidly URLs or tmdb:12345).
+ */
+function parseBulkTmdbIds(rawText: string): {
+  ids: number[];
+  invalidTokens: string[];
+} {
+  if (!rawText || !rawText.trim()) {
+    return { ids: [], invalidTokens: [] };
+  }
+
+  const tokens = rawText
+    .split(/[\n\r,;\t|\s]+/)
+    .map((t) => t.replace(/^["'`#]+|["'`.,;]+$/g, '').trim())
+    .filter(Boolean);
+
+  const ids: number[] = [];
+  const seen = new Set<number>();
+  const invalidTokens: string[] = [];
+
+  for (const token of tokens) {
+    let extractedNum: number | null = null;
+
+    if (/^\d{1,8}$/.test(token)) {
+      extractedNum = Number(token);
+    } else {
+      const prefixed = token.match(/^tmdb[:\-\s]*(\d{1,8})$/i);
+      const urlMatch = token.match(
+        /(?:themoviedb\.org|vidly\.pro|vidlink\.pro|vidsrc\.cc|embedmaster\.link|autoembed\.co|\/embed|\/player)\/(?:v2\/embed\/)?movie\/(?:tmdb\/)?(\d{1,8})/i
+      );
+      const matched = prefixed?.[1] || urlMatch?.[1];
+      if (matched) {
+        extractedNum = Number(matched);
+      }
+    }
+
+    if (
+      extractedNum !== null &&
+      Number.isInteger(extractedNum) &&
+      extractedNum >= 1 &&
+      extractedNum <= 99_999_999
+    ) {
+      if (!seen.has(extractedNum)) {
+        seen.add(extractedNum);
+        ids.push(extractedNum);
+      }
+      if (ids.length >= 500) break;
+    } else if (invalidTokens.length < 6) {
+      invalidTokens.push(token.slice(0, 24));
+    }
+  }
+
+  return { ids, invalidTokens };
+}
+
 const RESERVED_NON_TITLE_PATHS = new Set([
   'search',
   'movies',
@@ -292,99 +353,274 @@ const RESERVED_NON_TITLE_PATHS = new Set([
 ]);
 
 /**
- * Parses up to 500 JustWatch links or titles from any bulk text format:
- * - Comma-separated, newline-separated, semicolon-separated
- * - Space-separated URLs or glued URLs (https://...https://...)
- * - Automatically strips out bare non-title links like /in/search or /in/movies
+ * Formats Bulk JustWatch input in real time as the user types or pastes:
+ * - Replaces spaces inside movie names with `-` automatically (e.g. "Pushpa the rule part 2" -> "pushpa-the-rule-part-2")
+ * - Never inserts `-` immediately before or after a comma `,` or newline `\n`
+ *   (e.g. "Pushpa the rule part 2 , dhurandhara the revenge" -> "pushpa-the-rule-part-2, dhurandhara-the-revenge")
+ * - Leaves full `https://...` URLs untouched.
  */
-function parseBulkJustWatchLinks(rawText: string): string[] {
+function formatBulkJustWatchInput(rawText: string, isPaste = false): string {
+  if (!rawText) return '';
+
+  const normalized = rawText.replace(/\r\n/g, '\n');
+  const lines = normalized.split('\n');
+
+  const formattedLines = lines.map((line, lineIdx) => {
+    const isLastLine = lineIdx === lines.length - 1;
+
+    // Preserve full URLs untouched
+    if (/https?:\/\//i.test(line)) {
+      return line;
+    }
+
+    const segments = line.split(',');
+    return segments
+      .map((seg, segIdx) => {
+        const isLastSegmentOverall = isLastLine && segIdx === segments.length - 1;
+        const isFinishedSegment = isPaste || !isLastSegmentOverall;
+
+        if (isFinishedSegment) {
+          const trimmed = seg.trim();
+          if (!trimmed) return '';
+          const cleaned = trimmed
+            .replace(/['’]/g, '')
+            .replace(/[ \t]+/g, '-')
+            .replace(/-{2,}/g, '-')
+            .replace(/^-+|-+$/g, '')
+            .toLowerCase();
+          return segIdx > 0 ? ` ${cleaned}` : cleaned;
+        }
+
+        // Active segment currently being typed at the end
+        const hasLeadingSpaceAfterComma = segIdx > 0 && /^[ \t]+/.test(seg);
+        const body = seg.replace(/^[ \t]+/, '');
+
+        if (!body) {
+          return hasLeadingSpaceAfterComma ? ' ' : '';
+        }
+
+        const formattedBody = body
+          .replace(/['’]/g, '')
+          .replace(/[ \t]+/g, '-')
+          .replace(/-{2,}/g, '-')
+          .replace(/^-+/, '')
+          .toLowerCase();
+
+        return `${hasLeadingSpaceAfterComma ? ' ' : ''}${formattedBody}`;
+      })
+      .join(',');
+  });
+
+  return formattedLines.join('\n');
+}
+
+/**
+ * Parses up to 500 JustWatch movie slugs, titles, or full links from line-separated
+ * or comma-separated input. Automatically prepends `https://www.justwatch.com/{region}/movie/`
+ * when only a movie slug or name is typed, while keeping full URLs as-is.
+ */
+function parseBulkJustWatchLinks(
+  rawText: string,
+  defaultRegion = 'in'
+): string[] {
   if (!rawText || !rawText.trim()) return [];
+  const safeRegion =
+    /^[a-z]{2}$/i.test(defaultRegion.trim())
+      ? defaultRegion.trim().toLowerCase()
+      : 'in';
 
-  // Ensure glued or space-separated URLs are separated by newlines before splitting
-  const normalized = rawText
-    .replace(/([^\s,;])\s*(https?:\/\/)/gi, '$1\n$2')
-    .replace(/([^\s,;/])\s*((?:www\.)?justwatch\.com\/)/gi, '$1\nhttps://$2');
-
-  const rawTokens = normalized
-    .split(/[\n,;|\t]+/)
-    .flatMap((chunk) => {
-      const trimmedChunk = chunk.trim();
-      if (!trimmedChunk) return [];
-      const urlMatches = trimmedChunk.match(/https?:\/\/[^\s,;"'<>]+/gi);
-      if (urlMatches && urlMatches.length > 1) {
-        return urlMatches;
-      }
-      return [trimmedChunk];
-    })
-    .map((token) =>
-      token
-        .replace(/^\d+[\.\)\-:]\s*/, '')
-        .replace(/^["'`]+|["'`.,;]+$/g, '')
-        .trim()
-    )
+  const rawLines = rawText
+    .split(/[\n\r,]+/)
+    .map((line) => line.replace(/^["'`\s]+|["'`.,;\s]+$/g, '').trim())
     .filter(Boolean);
 
   const unique: string[] = [];
-  const seenKeys = new Set<string>();
+  const seen = new Set<string>();
 
-  for (const token of rawTokens) {
-    if (
-      token.startsWith('http://') ||
-      token.startsWith('https://') ||
-      token.includes('justwatch.com')
-    ) {
-      try {
-        const u = new URL(
-          token.startsWith('http') ? token : `https://${token}`
-        );
-        const qParam = (
-          u.searchParams.get('q') ||
-          u.searchParams.get('query') ||
-          u.searchParams.get('title') ||
-          ''
-        ).trim();
-        const pathParts = decodeURIComponent(u.pathname)
-          .replace(/\/+$/, '')
-          .replace(/\/season-\d+.*$/i, '')
-          .split('/')
-          .filter(Boolean);
-        const hasCountry = Boolean(
-          pathParts[0] && /^[a-z]{2}$/i.test(pathParts[0])
-        );
-        const typeSeg = (
-          hasCountry ? pathParts[1] || '' : pathParts[0] || ''
-        ).toLowerCase();
-        const slugSeg = (
-          hasCountry ? pathParts[2] || '' : pathParts[1] || ''
-        ).toLowerCase();
+  for (const entry of rawLines) {
+    // Support space-separated URLs pasted on one line
+    const urlMatches = entry.match(/https?:\/\/[^\s]+/gi);
+    const candidates = urlMatches && urlMatches.length > 0 ? urlMatches : [entry];
 
-        // Skip bare navigation links like https://www.justwatch.com/in/search (with no ?q= and no movie slug)
-        if (!qParam) {
-          if (!typeSeg && !slugSeg) continue;
-          if (
-            RESERVED_NON_TITLE_PATHS.has(typeSeg) &&
-            (!slugSeg || RESERVED_NON_TITLE_PATHS.has(slugSeg))
-          ) {
+    for (const rawCandidate of candidates) {
+      const cleaned = rawCandidate.replace(/[)\]>.,;'"`]+$/g, '').trim();
+      if (!cleaned) continue;
+
+      let resolvedUrl = '';
+
+      if (/justwatch\.com/i.test(cleaned)) {
+        try {
+          const parsed = new URL(
+            cleaned.startsWith('http') ? cleaned : `https://${cleaned}`
+          );
+          const segments = parsed.pathname.split('/').filter(Boolean);
+          const lastSeg = (segments[segments.length - 1] || '').toLowerCase();
+          if (segments.length < 2 || RESERVED_NON_TITLE_PATHS.has(lastSeg)) {
             continue;
           }
-          if (!slugSeg) continue;
+          resolvedUrl = `${parsed.origin}${parsed.pathname}`.replace(/\/+$/, '');
+        } catch {
+          continue;
         }
-      } catch {
-        // Keep token if URL parse fails
+      } else if (!/^https?:\/\//i.test(cleaned)) {
+        const trimmedPath = cleaned.replace(/^\/+|\/+$/g, '');
+        if (/^[a-z]{2}\/(?:movie|tv-show)\/.+/i.test(trimmedPath)) {
+          resolvedUrl = `https://www.justwatch.com/${trimmedPath}`;
+        } else if (/^(?:movie|tv-show)\/.+/i.test(trimmedPath)) {
+          resolvedUrl = `https://www.justwatch.com/${safeRegion}/${trimmedPath}`;
+        } else {
+          const slug = trimmedPath
+            .toLowerCase()
+            .replace(/['’]/g, '')
+            .replace(/[^a-z0-9]+/g, '-')
+            .replace(/^-+|-+$/g, '');
+          if (slug.length >= 1 && !RESERVED_NON_TITLE_PATHS.has(slug)) {
+            resolvedUrl = `https://www.justwatch.com/${safeRegion}/movie/${slug}`;
+          }
+        }
       }
-    } else if (RESERVED_NON_TITLE_PATHS.has(token.toLowerCase())) {
-      continue;
-    }
 
-    const dedupeKey = token.toLowerCase().replace(/\/+$/, '');
-    if (!seenKeys.has(dedupeKey)) {
-      seenKeys.add(dedupeKey);
-      unique.push(token);
+      if (resolvedUrl) {
+        const key = resolvedUrl.toLowerCase();
+        if (!seen.has(key)) {
+          seen.add(key);
+          unique.push(resolvedUrl);
+        }
+      }
+
+      if (unique.length >= 500) break;
     }
     if (unique.length >= 500) break;
   }
 
   return unique;
+}
+
+/**
+ * Browser-side fallback resolver for TMDB Movie IDs when a static host returns HTML
+ * for /api/tmdb/extract (e.g. before Netlify Functions are deployed).
+ */
+async function extractTmdbMovieDirectBrowserFallback(
+  tmdbId: number
+): Promise<any | null> {
+  const fetchPublicMeta = async () => {
+    try {
+      const ctrl = new AbortController();
+      const tid = window.setTimeout(() => ctrl.abort(), 5000);
+      const res = await fetch(
+        `https://94c8cb9f702d-tmdb-addon.baby-beamup.club/meta/movie/tmdb:${tmdbId}.json`,
+        { signal: ctrl.signal }
+      );
+      window.clearTimeout(tid);
+      if (!res.ok) return null;
+      const json = await res.json();
+      const meta = json?.meta;
+      if (!meta?.name) return null;
+      const directors: string[] = Array.isArray(meta.director)
+        ? meta.director.map((x: unknown) => String(x || '').trim()).filter(Boolean)
+        : [];
+      const cast: string[] = Array.isArray(meta.cast)
+        ? meta.cast.map((x: unknown) => String(x || '').trim()).filter(Boolean).slice(0, 10)
+        : [];
+      const yearMatch = String(meta.year || meta.released || '').match(/\b(19\d{2}|20\d{2})\b/);
+      const releaseYear = yearMatch ? Number(yearMatch[1]) : 2024;
+      const runtimeMatch = String(meta.runtime || '').match(/(\d+)/);
+      return {
+        source: 'tmdb_browser_fallback',
+        title: String(meta.name).trim(),
+        releaseYear,
+        synopsis: String(meta.description || '').trim(),
+        tagline: `Watch ${String(meta.name).trim()} (${releaseYear})`,
+        durationMinutes: runtimeMatch ? Number(runtimeMatch[1]) : 120,
+        maturityRating: 'PG-13',
+        genres: Array.isArray(meta.genres) && meta.genres.length > 0 ? meta.genres.slice(0, 5) : ['Drama'],
+        mediaType: 'movie',
+        tmdbId,
+        imdbId: typeof meta.imdb_id === 'string' ? meta.imdb_id : undefined,
+        popularScore: Math.min(99, Math.max(60, Math.round((Number(meta.imdbRating) || 8.0) * 10))),
+        posterUrl: typeof meta.poster === 'string' ? meta.poster : undefined,
+        backdropUrl: typeof meta.background === 'string' ? meta.background : meta.poster,
+        directorOrCreator: directors.join(', ') || 'Featured Creator',
+        cast: cast.length > 0 ? cast : ['Featured Cast'],
+        credits: [],
+        dubbedTracks: [],
+        justWatchUrl: '',
+      };
+    } catch {
+      return null;
+    }
+  };
+
+  const fetchWikidataCinemeta = async () => {
+    try {
+      const sparql = `SELECT (SAMPLE(?lEn) AS ?tEn) (SAMPLE(?lMul) AS ?tMul) (SAMPLE(?imdb) AS ?imdbId) (MIN(YEAR(?pub)) AS ?yr) WHERE { ?item wdt:P4947 "${tmdbId}". OPTIONAL { ?item rdfs:label ?lEn . FILTER(LANG(?lEn) = "en") } OPTIONAL { ?item rdfs:label ?lMul . FILTER(LANG(?lMul) = "mul") } OPTIONAL { ?item wdt:P345 ?imdb. } OPTIONAL { ?item wdt:P577 ?pub. } }`;
+      const ctrl = new AbortController();
+      const tid = window.setTimeout(() => ctrl.abort(), 5500);
+      const wdRes = await fetch(
+        `https://query.wikidata.org/sparql?format=json&query=${encodeURIComponent(sparql)}`,
+        {
+          signal: ctrl.signal,
+          headers: { Accept: 'application/sparql-results+json' },
+        }
+      );
+      window.clearTimeout(tid);
+      if (!wdRes.ok) return null;
+      const wdJson = await wdRes.json();
+      const row = wdJson?.results?.bindings?.[0];
+      const rawLabel = String(row?.tEn?.value || row?.tMul?.value || '').trim();
+      const imdbId =
+        typeof row?.imdbId?.value === 'string' && /^tt\d+$/i.test(row.imdbId.value)
+          ? row.imdbId.value
+          : undefined;
+      let cmMeta: any = null;
+      if (imdbId) {
+        try {
+          const cmRes = await fetch(
+            `https://v3-cinemeta.strem.io/meta/movie/${imdbId}.json`
+          );
+          if (cmRes.ok) {
+            const cmJson = await cmRes.json();
+            cmMeta = cmJson?.meta || null;
+          }
+        } catch {
+          // Ignore Cinemeta errors
+        }
+      }
+      const title =
+        (typeof cmMeta?.name === 'string' && cmMeta.name.trim()) ||
+        (rawLabel && !/^Q\d+$/.test(rawLabel) ? rawLabel : '');
+      if (!title) return null;
+      const yearMatch = String(cmMeta?.year || row?.yr?.value || '').match(/\b(19\d{2}|20\d{2})\b/);
+      const releaseYear = yearMatch ? Number(yearMatch[1]) : 2024;
+      const runtimeMatch = String(cmMeta?.runtime || '').match(/(\d+)/);
+      return {
+        source: 'wikidata_browser_fallback',
+        title,
+        releaseYear,
+        synopsis: String(cmMeta?.description || '').trim(),
+        tagline: `Watch ${title} (${releaseYear})`,
+        durationMinutes: runtimeMatch ? Number(runtimeMatch[1]) : 120,
+        maturityRating: 'PG-13',
+        genres: Array.isArray(cmMeta?.genres) && cmMeta.genres.length > 0 ? cmMeta.genres.slice(0, 5) : ['Drama'],
+        mediaType: 'movie',
+        tmdbId,
+        imdbId,
+        popularScore: Math.min(99, Math.max(60, Math.round((Number(cmMeta?.imdbRating) || 8.0) * 10))),
+        posterUrl: typeof cmMeta?.poster === 'string' ? cmMeta.poster : undefined,
+        backdropUrl: typeof cmMeta?.background === 'string' ? cmMeta.background : cmMeta?.poster,
+        directorOrCreator: Array.isArray(cmMeta?.director) ? cmMeta.director.join(', ') : 'Featured Creator',
+        cast: Array.isArray(cmMeta?.cast) && cmMeta.cast.length > 0 ? cmMeta.cast.slice(0, 10) : ['Featured Cast'],
+        credits: [],
+        dubbedTracks: [],
+        justWatchUrl: '',
+      };
+    } catch {
+      return null;
+    }
+  };
+
+  const [a, b] = await Promise.all([fetchPublicMeta(), fetchWikidataCinemeta()]);
+  return a || b;
 }
 
 function buildMediaItemFromExtractedData(extracted: any): {
@@ -483,7 +719,7 @@ function buildMediaItemFromExtractedData(extracted: any): {
 
   const fallbackSeed: Omit<MediaItem, 'posterUrl' | 'backdropUrl'> = {
     id: docId,
-    tmdbId: finalTmdbId,
+    tmdbId: Math.max(1, Math.round(finalTmdbId)),
     mediaType: finalMediaType,
     title: rawTitle,
     tagline: safeTagline,
@@ -492,11 +728,11 @@ function buildMediaItemFromExtractedData(extracted: any): {
     genres: safeGenres,
     releaseYear: Math.min(
       2100,
-      Math.max(1900, Number(extracted.releaseYear) || 2024)
+      Math.max(1900, Math.round(Number(extracted.releaseYear) || 2024))
     ),
     durationMinutes: Math.min(
       1000,
-      Math.max(1, Number(extracted.durationMinutes) || 120)
+      Math.max(1, Math.round(Number(extracted.durationMinutes) || 120))
     ),
     maturityRating: extracted.maturityRating || 'PG-13',
     directorOrCreator: safeDirector,
@@ -533,6 +769,19 @@ function buildMediaItemFromExtractedData(extracted: any): {
     ).slice(0, 2048),
   };
 
+  const resolvedDubs: DubbedAudioTrack[] =
+    Array.isArray(extracted.dubbedTracks) && extracted.dubbedTracks.length > 0
+      ? extracted.dubbedTracks.slice(0, 14)
+      : buildDefaultDubbedTracksForItem(item);
+
+  item.dubbedTracks = resolvedDubs;
+  try {
+    const rawDubJson = JSON.stringify(resolvedDubs);
+    item.dubbedAudioJson = rawDubJson.length <= 24000 ? rawDubJson : '[]';
+  } catch {
+    item.dubbedAudioJson = '[]';
+  }
+
   return { item, serializedCredits };
 }
 
@@ -568,7 +817,6 @@ export const AdminStudioModal: React.FC<AdminStudioModalProps> = ({
 
   const [editingId, setEditingId] = useState<string | null>(null);
   const [justWatchUrl, setJustWatchUrl] = useState<string>('');
-  const [isExtractingJw, setIsExtractingJw] = useState<boolean>(false);
   const [isSaving, setIsSaving] = useState<boolean>(false);
   const [statusMessage, setStatusMessage] = useState<string | null>(null);
   const [errorMessage, setErrorMessage] = useState<string | null>(null);
@@ -647,14 +895,50 @@ export const AdminStudioModal: React.FC<AdminStudioModalProps> = ({
     }));
   };
 
-  // Multi-Link JustWatch Batch Importer State (Up to 500 Comma-Separated Links)
-  const [multiLinksInput, setMultiLinksInput] = useState<string>('');
-  const [isBatchRunning, setIsBatchRunning] = useState<boolean>(false);
-  const [batchResults, setBatchResults] = useState<BatchLinkResultItem[]>([]);
-  const [batchCompletedCount, setBatchCompletedCount] = useState<number>(0);
-  const [batchTotalCount, setBatchTotalCount] = useState<number>(0);
-  const [visibleBatchCount, setVisibleBatchCount] = useState<number>(60);
-  const cancelBatchRef = useRef<boolean>(false);
+  // Single, Bulk, Release-Date & JustWatch Bulk Uploader State
+  const [tmdbUploadMode, setTmdbUploadMode] = useState<
+    'single' | 'bulk' | 'date' | 'justwatch'
+  >('single');
+  const [singleTmdbIdInput, setSingleTmdbIdInput] = useState<string>('');
+  const [bulkTmdbIdsInput, setBulkTmdbIdsInput] = useState<string>('');
+  const [bulkJustWatchInput, setBulkJustWatchInput] = useState<string>('');
+  const [justWatchRegion, setJustWatchRegion] = useState<string>('in');
+  const [isExtractingSingleTmdb, setIsExtractingSingleTmdb] = useState<boolean>(false);
+  const [isTmdbBatchRunning, setIsTmdbBatchRunning] = useState<boolean>(false);
+  const [tmdbBatchResults, setTmdbBatchResults] = useState<BatchLinkResultItem[]>([]);
+  const [tmdbBatchCompleted, setTmdbBatchCompleted] = useState<number>(0);
+  const [tmdbBatchTotal, setTmdbBatchTotal] = useState<number>(0);
+  const [visibleTmdbBatchCount, setVisibleTmdbBatchCount] = useState<number>(60);
+  const cancelTmdbBatchRef = useRef<boolean>(false);
+
+  // Release Date Range (From -> To) TMDB Discovery State
+  const formatLocalIsoDate = (dateObj: Date) => {
+    const y = dateObj.getFullYear();
+    const m = String(dateObj.getMonth() + 1).padStart(2, '0');
+    const d = String(dateObj.getDate()).padStart(2, '0');
+    return `${y}-${m}-${d}`;
+  };
+  const [dateFromInput, setDateFromInput] = useState<string>(() => {
+    const d = new Date();
+    d.setDate(d.getDate() - 7);
+    return formatLocalIsoDate(d);
+  });
+  const [dateToInput, setDateToInput] = useState<string>(() =>
+    formatLocalIsoDate(new Date())
+  );
+  const [dateDiscoverLimit, setDateDiscoverLimit] = useState<number>(150);
+  const [isDiscoveringByDate, setIsDiscoveringByDate] = useState<boolean>(false);
+  const [dateDiscoveredMovies, setDateDiscoveredMovies] = useState<
+    Array<{
+      tmdbId: number;
+      title: string;
+      releaseDate: string;
+      posterUrl?: string;
+    }>
+  >([]);
+  const [dateSelectedTmdbIds, setDateSelectedTmdbIds] = useState<number[]>([]);
+  const [lastDiscoveredRangeLabel, setLastDiscoveredRangeLabel] =
+    useState<string>('');
 
   // Firebase Project Switcher & Security Rules Drawer State
   const [rulesCopied, setRulesCopied] = useState<boolean>(false);
@@ -681,6 +965,11 @@ export const AdminStudioModal: React.FC<AdminStudioModalProps> = ({
     useState<string>('Featured Creator');
   const [castInput, setCastInput] = useState<string>('Lead Cast');
   const [credits, setCredits] = useState<PersonCredit[]>([]);
+  const [dubbedTracks, setDubbedTracks] = useState<DubbedAudioTrack[]>([]);
+  const [directStreamUrl, setDirectStreamUrl] = useState<string>('');
+  const [directQualities, setDirectQualities] = useState<DirectStreamQuality[]>([]);
+  const [directAudioSources, setDirectAudioSources] = useState<DirectAudioSource[]>([]);
+  const [directSubtitles, setDirectSubtitles] = useState<DirectSubtitleTrack[]>([]);
   const [posterUrl, setPosterUrl] = useState<string>('');
   const [backdropUrl, setBackdropUrl] = useState<string>('');
   const [extraBackdrops, setExtraBackdrops] = useState<string[]>([]);
@@ -705,10 +994,58 @@ export const AdminStudioModal: React.FC<AdminStudioModalProps> = ({
 
   const formRef = useRef<HTMLFormElement>(null);
 
-  // Parse up to 500 comma/newline/space/glued JustWatch links while filtering out bare /search pages
-  const parsedMultiLinks = useMemo(
-    () => parseBulkJustWatchLinks(multiLinksInput),
-    [multiLinksInput]
+  // Parse up to 500 line-separated or comma-separated TMDB IDs
+  const parsedTmdbBulk = useMemo(
+    () => parseBulkTmdbIds(bulkTmdbIdsInput),
+    [bulkTmdbIdsInput]
+  );
+
+  // Parse up to 500 JustWatch movie slugs, titles, or full links
+  const parsedJustWatchLinks = useMemo(
+    () => parseBulkJustWatchLinks(bulkJustWatchInput, justWatchRegion),
+    [bulkJustWatchInput, justWatchRegion]
+  );
+
+  const existingCatalogTmdbSet = useMemo(() => {
+    const set = new Set<number>();
+    for (const m of catalog) {
+      const idNum = Number(m.tmdbId);
+      if (idNum > 0 && idNum !== 10000) {
+        set.add(idNum);
+      }
+    }
+    return set;
+  }, [catalog]);
+
+  const existingCatalogJwSet = useMemo(() => {
+    const set = new Set<string>();
+    for (const m of catalog) {
+      const jw = (m.justWatchUrl || '').trim().toLowerCase().replace(/\/+$/, '');
+      if (jw) set.add(jw);
+    }
+    return set;
+  }, [catalog]);
+
+  const justWatchAlreadyInCatalogCount = useMemo(
+    () =>
+      parsedJustWatchLinks.filter((link) =>
+        existingCatalogJwSet.has(link.trim().toLowerCase().replace(/\/+$/, ''))
+      ).length,
+    [parsedJustWatchLinks, existingCatalogJwSet]
+  );
+
+  const tmdbBulkAlreadyInCatalogCount = useMemo(
+    () =>
+      parsedTmdbBulk.ids.filter((id) => existingCatalogTmdbSet.has(id)).length,
+    [parsedTmdbBulk.ids, existingCatalogTmdbSet]
+  );
+
+  const tmdbBatchReadyCount = useMemo(
+    () =>
+      tmdbBatchResults.filter(
+        (entry) => entry.status === 'extracted' && entry.draftItem
+      ).length,
+    [tmdbBatchResults]
   );
 
   useEffect(() => {
@@ -795,6 +1132,21 @@ export const AdminStudioModal: React.FC<AdminStudioModalProps> = ({
     setDirectorOrCreator(item.directorOrCreator);
     setCastInput(item.cast.join(', '));
     setCredits(Array.isArray(item.credits) ? item.credits : []);
+    setDubbedTracks(
+      Array.isArray(item.dubbedTracks) && item.dubbedTracks.length > 0
+        ? item.dubbedTracks
+        : buildDefaultDubbedTracksForItem(item)
+    );
+    setDirectStreamUrl(item.directStreamUrl || '');
+    setDirectQualities(
+      Array.isArray(item.directQualities) ? item.directQualities : []
+    );
+    setDirectAudioSources(
+      Array.isArray(item.directAudioSources) ? item.directAudioSources : []
+    );
+    setDirectSubtitles(
+      Array.isArray(item.directSubtitles) ? item.directSubtitles : []
+    );
     setPosterUrl(item.posterUrl);
     setBackdropUrl(item.backdropUrl);
     setExtraBackdrops([]);
@@ -818,6 +1170,11 @@ export const AdminStudioModal: React.FC<AdminStudioModalProps> = ({
     setDirectorOrCreator('Featured Director');
     setCastInput('Featured Cast');
     setCredits([]);
+    setDubbedTracks([]);
+    setDirectStreamUrl('');
+    setDirectQualities([]);
+    setDirectAudioSources([]);
+    setDirectSubtitles([]);
     setPosterUrl('');
     setBackdropUrl('');
     setExtraBackdrops([]);
@@ -866,6 +1223,9 @@ export const AdminStudioModal: React.FC<AdminStudioModalProps> = ({
     if (Array.isArray(data.credits)) {
       setCredits(data.credits);
     }
+    if (Array.isArray(data.dubbedTracks) && data.dubbedTracks.length > 0) {
+      setDubbedTracks(data.dubbedTracks);
+    }
     if (data.posterUrl) setPosterUrl(data.posterUrl);
     if (data.backdropUrl) setBackdropUrl(data.backdropUrl);
     if (Array.isArray(data.extraBackdrops)) {
@@ -903,6 +1263,39 @@ export const AdminStudioModal: React.FC<AdminStudioModalProps> = ({
     const docRef = doc(db, 'catalog', item.id);
     const existingItem = catalog.find((c) => c.id === item.id);
 
+    let serializedDubbedAudio = item.dubbedAudioJson || '[]';
+    if (
+      (!serializedDubbedAudio || serializedDubbedAudio === '[]') &&
+      Array.isArray(item.dubbedTracks) &&
+      item.dubbedTracks.length > 0
+    ) {
+      try {
+        const rawDub = JSON.stringify(item.dubbedTracks.slice(0, 14));
+        serializedDubbedAudio = rawDub.length <= 24000 ? rawDub : '[]';
+      } catch {
+        serializedDubbedAudio = '[]';
+      }
+    }
+
+    let serializedDirectConfig = item.directStreamConfigJson || '{}';
+    if (!serializedDirectConfig || serializedDirectConfig === '{}') {
+      const cleanQ = (item.directQualities || []).filter((q) => q.url.trim());
+      const cleanA = (item.directAudioSources || []).filter((a) => a.url.trim());
+      const cleanS = (item.directSubtitles || []).filter((s) => s.url.trim());
+      if (cleanQ.length > 0 || cleanA.length > 0 || cleanS.length > 0) {
+        try {
+          const rawCfg = JSON.stringify({
+            qualities: cleanQ.slice(0, 8),
+            audioSources: cleanA.slice(0, 10),
+            subtitles: cleanS.slice(0, 12),
+          });
+          serializedDirectConfig = rawCfg.length <= 24000 ? rawCfg : '{}';
+        } catch {
+          serializedDirectConfig = '{}';
+        }
+      }
+    }
+
     const payload: Record<string, any> = {
       id: item.id,
       tmdbId: item.tmdbId,
@@ -918,6 +1311,9 @@ export const AdminStudioModal: React.FC<AdminStudioModalProps> = ({
       directorOrCreator: item.directorOrCreator,
       cast: item.cast,
       creditsJson: serializedCredits,
+      dubbedAudioJson: serializedDubbedAudio,
+      directStreamUrl: (item.directStreamUrl || '').trim().slice(0, 2048),
+      directStreamConfigJson: serializedDirectConfig,
       posterUrl: item.posterUrl,
       backdropUrl: item.backdropUrl,
       cinesrcEmbedUrl: (item.cinesrcEmbedUrl || '').slice(0, 1024),
@@ -947,6 +1343,37 @@ export const AdminStudioModal: React.FC<AdminStudioModalProps> = ({
     serializedCredits: string
   ): Record<string, any> => {
     const existingItem = catalog.find((c) => c.id === item.id);
+    let serializedDubbedAudio = item.dubbedAudioJson || '[]';
+    if (
+      (!serializedDubbedAudio || serializedDubbedAudio === '[]') &&
+      Array.isArray(item.dubbedTracks) &&
+      item.dubbedTracks.length > 0
+    ) {
+      try {
+        const rawDub = JSON.stringify(item.dubbedTracks.slice(0, 14));
+        serializedDubbedAudio = rawDub.length <= 24000 ? rawDub : '[]';
+      } catch {
+        serializedDubbedAudio = '[]';
+      }
+    }
+    let serializedDirectConfig = item.directStreamConfigJson || '{}';
+    if (!serializedDirectConfig || serializedDirectConfig === '{}') {
+      const cleanQ = (item.directQualities || []).filter((q) => q.url.trim());
+      const cleanA = (item.directAudioSources || []).filter((a) => a.url.trim());
+      const cleanS = (item.directSubtitles || []).filter((s) => s.url.trim());
+      if (cleanQ.length > 0 || cleanA.length > 0 || cleanS.length > 0) {
+        try {
+          const rawCfg = JSON.stringify({
+            qualities: cleanQ.slice(0, 8),
+            audioSources: cleanA.slice(0, 10),
+            subtitles: cleanS.slice(0, 12),
+          });
+          serializedDirectConfig = rawCfg.length <= 24000 ? rawCfg : '{}';
+        } catch {
+          serializedDirectConfig = '{}';
+        }
+      }
+    }
     const payload: Record<string, any> = {
       id: item.id,
       tmdbId: item.tmdbId,
@@ -962,6 +1389,9 @@ export const AdminStudioModal: React.FC<AdminStudioModalProps> = ({
       directorOrCreator: item.directorOrCreator,
       cast: item.cast,
       creditsJson: serializedCredits,
+      dubbedAudioJson: serializedDubbedAudio,
+      directStreamUrl: (item.directStreamUrl || '').trim().slice(0, 2048),
+      directStreamConfigJson: serializedDirectConfig,
       posterUrl: item.posterUrl,
       backdropUrl: item.backdropUrl,
       cinesrcEmbedUrl: (item.cinesrcEmbedUrl || '').slice(0, 1024),
@@ -981,19 +1411,112 @@ export const AdminStudioModal: React.FC<AdminStudioModalProps> = ({
     return payload;
   };
 
+  const extractTmdbMovieResilient = async (
+    targetTmdbId: number
+  ): Promise<{ ok: boolean; data: any }> => {
+    const res = await safeApiFetchJson<any>('/api/tmdb/extract', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ tmdbId: targetTmdbId }),
+    });
+    if (res.ok && res.data?.title) {
+      return { ok: true, data: res.data };
+    }
+    if (res.isStaticFallback || !res.data) {
+      const direct = await extractTmdbMovieDirectBrowserFallback(targetTmdbId);
+      if (direct?.title) {
+        return { ok: true, data: direct };
+      }
+    }
+    return { ok: false, data: res.data };
+  };
+
   /**
-   * Multi-Link JustWatch Batch Processor (Up to 500 Links at One Time without UI freezing)
-   * Uses throttled UI state flushes, event-loop yielding, and batched Firestore commits
-   * so uploading 500 movies at once never blocks the browser thread or triggers 500 snapshot re-renders.
+   * Single TMDB ID Uploader (Fetch into Editor/Preview OR Publish Immediately in 1 Click).
+   * Automatically switches to Bulk Mode if multiple IDs are entered or pasted.
    */
-  const handleRunMultiLinkBatch = async (
-    autoPublishToFirestore: boolean,
-    explicitLinks?: string[]
+  const handleSingleTmdbUpload = async (
+    autoPublish: boolean,
+    overrideRaw?: string
   ) => {
-    const linksToProcess = (explicitLinks || parsedMultiLinks).slice(0, 500);
-    if (linksToProcess.length === 0) {
+    const raw = overrideRaw !== undefined ? overrideRaw : singleTmdbIdInput;
+    const parsed = parseBulkTmdbIds(raw);
+
+    if (parsed.ids.length === 0) {
       setErrorMessage(
-        'Please paste valid JustWatch movie links (e.g. https://www.justwatch.com/in/movie/...).'
+        'Please enter a valid numeric TMDB Movie ID (for example: 157336 for Interstellar).'
+      );
+      return;
+    }
+
+    if (parsed.ids.length > 1) {
+      setTmdbUploadMode('bulk');
+      setBulkTmdbIdsInput(parsed.ids.join('\n'));
+      setSingleTmdbIdInput('');
+      await handleRunTmdbBulkBatch(autoPublish, parsed.ids);
+      return;
+    }
+
+    if (autoPublish && (!currentUser || !isAdmin)) {
+      setErrorMessage(`Only ${ADMIN_EMAIL} can publish to the catalog.`);
+      return;
+    }
+
+    const targetTmdbId = parsed.ids[0];
+    setIsExtractingSingleTmdb(true);
+    setErrorMessage(null);
+    setStatusMessage(null);
+
+    try {
+      const { ok, data: extracted } = await extractTmdbMovieResilient(targetTmdbId);
+
+      if (!ok || !extracted?.title) {
+        setErrorMessage(
+          extracted?.error ||
+            `Could not find TMDB movie #${targetTmdbId}. Please check the ID.`
+        );
+        return;
+      }
+
+      if (autoPublish) {
+        const { item, serializedCredits } =
+          buildMediaItemFromExtractedData(extracted);
+        await persistMediaItemToFirestore(item, serializedCredits);
+        setSingleTmdbIdInput('');
+        setStatusMessage(
+          `Uploaded "${item.title}" (${item.releaseYear}) [TMDB #${item.tmdbId}] to the live catalog!`
+        );
+      } else {
+        applyExtractedDataToForm(extracted);
+        setShowLivePreview(true);
+        setStatusMessage(
+          `Loaded "${extracted.title}" (${extracted.releaseYear}) from TMDB #${targetTmdbId}. Review and click Publish when ready.`
+        );
+      }
+    } catch (err: unknown) {
+      setErrorMessage(
+        err instanceof Error
+          ? err.message
+          : `Failed to upload TMDB movie #${targetTmdbId}.`
+      );
+    } finally {
+      setIsExtractingSingleTmdb(false);
+    }
+  };
+
+  /**
+   * Bulk TMDB ID Importer (Line-separated or Comma-separated, up to 500 IDs).
+   * Uses 8-way concurrency, O(1) deduplication, throttled progress updates,
+   * and 50-item atomic Firestore writeBatch commits.
+   */
+  const handleRunTmdbBulkBatch = async (
+    autoPublishToFirestore: boolean,
+    explicitIds?: number[]
+  ) => {
+    const idsToProcess = (explicitIds || parsedTmdbBulk.ids).slice(0, 500);
+    if (idsToProcess.length === 0) {
+      setErrorMessage(
+        'Paste one or more TMDB Movie IDs separated by commas or new lines (for example: 157336, 27205, 693134).'
       );
       return;
     }
@@ -1003,40 +1526,38 @@ export const AdminStudioModal: React.FC<AdminStudioModalProps> = ({
       return;
     }
 
-    cancelBatchRef.current = false;
-    setIsBatchRunning(true);
+    cancelTmdbBatchRef.current = false;
+    setIsTmdbBatchRunning(true);
     setErrorMessage(null);
     setStatusMessage(null);
-    setBatchTotalCount(linksToProcess.length);
-    setBatchCompletedCount(0);
-    setVisibleBatchCount(60);
+    setTmdbBatchTotal(idsToProcess.length);
+    setTmdbBatchCompleted(0);
+    setVisibleTmdbBatchCount(60);
 
-    const workingResults: BatchLinkResultItem[] = linksToProcess.map(
-      (raw, idx) => ({
+    const workingResults: BatchLinkResultItem[] = idsToProcess.map(
+      (id, idx) => ({
         index: idx,
-        rawInput: raw,
+        rawInput: `TMDB #${id}`,
         status: 'pending',
       })
     );
-    setBatchResults([...workingResults]);
+    setTmdbBatchResults([...workingResults]);
 
-    // O(1) Set lookup maps for existing catalog movies + newly extracted movies in this batch
     const knownTitleMap = new Map<string, MediaItem>();
     const knownTmdbMap = new Map<number, MediaItem>();
-    const knownJwMap = new Map<string, MediaItem>();
     const registerKnownMovie = (m: MediaItem) => {
       const nt = m.title.trim().toLowerCase();
       if (nt) knownTitleMap.set(nt, m);
-      if (m.tmdbId && m.tmdbId !== 157336 && m.tmdbId !== 10000) {
+      if (m.tmdbId && m.tmdbId !== 10000) {
         knownTmdbMap.set(Number(m.tmdbId), m);
       }
-      const njw = (m.justWatchUrl || '').trim().toLowerCase().replace(/\/+$/, '');
-      if (njw) knownJwMap.set(njw, m);
     };
     catalog.forEach(registerKnownMovie);
 
-    const findFastDuplicate = (candidate: Partial<MediaItem>): MediaItem | undefined => {
-      if (candidate.tmdbId && candidate.tmdbId !== 157336 && candidate.tmdbId !== 10000) {
+    const findFastDuplicate = (
+      candidate: Partial<MediaItem>
+    ): MediaItem | undefined => {
+      if (candidate.tmdbId && candidate.tmdbId !== 10000) {
         const byTmdb = knownTmdbMap.get(Number(candidate.tmdbId));
         if (byTmdb) return byTmdb;
       }
@@ -1044,11 +1565,6 @@ export const AdminStudioModal: React.FC<AdminStudioModalProps> = ({
       if (nt) {
         const byTitle = knownTitleMap.get(nt);
         if (byTitle) return byTitle;
-      }
-      const njw = (candidate.justWatchUrl || '').trim().toLowerCase().replace(/\/+$/, '');
-      if (njw) {
-        const byJw = knownJwMap.get(njw);
-        if (byJw) return byJw;
       }
       return undefined;
     };
@@ -1066,14 +1582,14 @@ export const AdminStudioModal: React.FC<AdminStudioModalProps> = ({
 
     const flushUiState = (force = false) => {
       const now = Date.now();
-      if (force || now - lastUiFlushMs >= 350) {
+      if (force || now - lastUiFlushMs >= 300) {
         lastUiFlushMs = now;
-        setBatchCompletedCount(completedCount);
-        setBatchResults([...workingResults]);
+        setTmdbBatchCompleted(completedCount);
+        setTmdbBatchResults([...workingResults]);
       }
     };
 
-    const flushFirestoreBatchChunk = async (
+    const flushFirestoreChunk = async (
       chunk: Array<{ item: MediaItem; serializedCredits: string }>
     ) => {
       if (chunk.length === 0 || !currentUser || !isAdmin) return;
@@ -1089,15 +1605,29 @@ export const AdminStudioModal: React.FC<AdminStudioModalProps> = ({
       await batch.commit();
     };
 
-    const concurrency = Math.min(10, linksToProcess.length);
+    const concurrency = Math.min(8, idsToProcess.length);
 
     const worker = async () => {
-      while (!cancelBatchRef.current) {
+      while (!cancelTmdbBatchRef.current) {
         const currentIndex = nextCursor;
         nextCursor += 1;
-        if (currentIndex >= linksToProcess.length) break;
+        if (currentIndex >= idsToProcess.length) break;
 
-        const targetLink = linksToProcess[currentIndex];
+        const targetId = idsToProcess[currentIndex];
+        const preExisting = knownTmdbMap.get(targetId);
+        if (preExisting) {
+          failCount += 1;
+          completedCount += 1;
+          workingResults[currentIndex] = {
+            ...workingResults[currentIndex],
+            status: 'error',
+            errorText: `Already in catalog: "${preExisting.title}"`,
+            draftItem: preExisting,
+          };
+          flushUiState(false);
+          continue;
+        }
+
         workingResults[currentIndex] = {
           ...workingResults[currentIndex],
           status: 'extracting',
@@ -1105,24 +1635,11 @@ export const AdminStudioModal: React.FC<AdminStudioModalProps> = ({
         flushUiState(false);
 
         try {
-          const isUrl =
-            targetLink.includes('justwatch.com') ||
-            targetLink.startsWith('http');
-          const { ok, data: extracted } = await safeApiFetchJson<any>(
-            '/api/justwatch/extract',
-            {
-              method: 'POST',
-              headers: { 'Content-Type': 'application/json' },
-              body: JSON.stringify({
-                justWatchUrl: isUrl ? targetLink : '',
-                title: isUrl ? '' : targetLink,
-              }),
-            }
-          );
+          const { ok, data: extracted } = await extractTmdbMovieResilient(targetId);
 
           if (!ok || !extracted?.title) {
             throw new Error(
-              extracted?.error || 'Could not extract from JustWatch link'
+              extracted?.error || `TMDB #${targetId} not found`
             );
           }
 
@@ -1135,7 +1652,7 @@ export const AdminStudioModal: React.FC<AdminStudioModalProps> = ({
             workingResults[currentIndex] = {
               ...workingResults[currentIndex],
               status: 'error',
-              errorText: `Duplicate movie skipped: "${existingDuplicate.title}" is already in catalog`,
+              errorText: `Duplicate skipped: "${existingDuplicate.title}" is already in catalog`,
               extractedData: extracted,
               draftItem: item,
             };
@@ -1155,13 +1672,13 @@ export const AdminStudioModal: React.FC<AdminStudioModalProps> = ({
             extractedData: extracted,
             draftItem: item,
           };
-        } catch (err: any) {
+        } catch (err: unknown) {
           failCount += 1;
           workingResults[currentIndex] = {
             ...workingResults[currentIndex],
             status: 'error',
             errorText:
-              err instanceof Error ? err.message : 'Extraction failed',
+              err instanceof Error ? err.message : 'TMDB lookup failed',
           };
         } finally {
           completedCount += 1;
@@ -1172,48 +1689,228 @@ export const AdminStudioModal: React.FC<AdminStudioModalProps> = ({
 
     await Promise.all(Array.from({ length: concurrency }, () => worker()));
 
-    // Commit all extracted movies at the end in fast 50-item atomic batches
-    // so Firestore onSnapshot never interrupts extraction workers mid-flight
     if (autoPublishToFirestore && pendingFirestoreWrites.length > 0) {
       try {
         while (pendingFirestoreWrites.length > 0) {
-          const remainingChunk = pendingFirestoreWrites.splice(0, 50);
-          await flushFirestoreBatchChunk(remainingChunk);
+          const chunk = pendingFirestoreWrites.splice(0, 50);
+          await flushFirestoreChunk(chunk);
         }
       } catch (err) {
-        console.error('Batch Firestore commit error:', err);
+        console.error('TMDB bulk Firestore commit error:', err);
+        setErrorMessage(
+          'Some movies could not be committed to Firestore. Please retry.'
+        );
       }
     }
 
     flushUiState(true);
-    setIsBatchRunning(false);
+    setIsTmdbBatchRunning(false);
     if (autoPublishToFirestore) {
       setStatusMessage(
-        `Multi-Link Batch Complete: ${successCount} of ${linksToProcess.length} movie(s) extracted & published to the app!${
-          failCount > 0 ? ` (${failCount} skipped/failed)` : ''
+        `TMDB Bulk Upload Complete: ${successCount} of ${idsToProcess.length} movie(s) published to the live catalog.${
+          failCount > 0 ? ` (${failCount} skipped or not found)` : ''
         }`
       );
     } else {
       setStatusMessage(
-        `Multi-Link Extraction Complete: ${successCount} of ${linksToProcess.length} movie(s) ready for preview or 1-click publish!`
+        `TMDB Preview Ready: ${successCount} of ${idsToProcess.length} movie(s) fetched. Click "Publish All Ready" to save them.`
       );
     }
   };
 
   /**
-   * Publishes all already-extracted items in the batch queue in fast 50-item Firestore batches
-   * with O(1) duplicate detection for up to 500 movies
+   * Release Date Range Discovery (From -> To):
+   * Fetches all TMDB movie IDs released within the chosen dates and either
+   * previews the list for selection or immediately uploads all new releases.
    */
-  const handlePublishAllExtractedBatch = async () => {
-    if (!currentUser || !isAdmin) return;
-    const readyItems = batchResults.filter(
-      (b) => b.status === 'extracted' && b.draftItem && b.extractedData
-    );
-    if (readyItems.length === 0) return;
+  const handleDiscoverMoviesByDate = async (autoUploadAllNew: boolean) => {
+    const from = dateFromInput.trim();
+    const to = (dateToInput || dateFromInput).trim();
+    if (!from || !to) {
+      setErrorMessage('Please choose both a From date and a To date.');
+      return;
+    }
+    if (from > to) {
+      setErrorMessage('The "From" date must be on or before the "To" date.');
+      return;
+    }
+    if (autoUploadAllNew && (!currentUser || !isAdmin)) {
+      setErrorMessage(`Only ${ADMIN_EMAIL} can publish to the catalog.`);
+      return;
+    }
 
-    setIsBatchRunning(true);
-    let publishedNow = 0;
-    const nextResults = [...batchResults];
+    setIsDiscoveringByDate(true);
+    setErrorMessage(null);
+    setStatusMessage(null);
+
+    try {
+      const apiRes = await safeApiFetchJson<{
+        source?: string;
+        fromDate?: string;
+        toDate?: string;
+        totalFound?: number;
+        truncated?: boolean;
+        movies?: Array<{
+          tmdbId: number;
+          title: string;
+          releaseDate: string;
+          posterUrl?: string;
+        }>;
+        error?: string;
+      }>('/api/tmdb/discover-by-date', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          fromDate: from,
+          toDate: to,
+          limit: dateDiscoverLimit,
+        }),
+      });
+
+      let foundMovies: Array<{
+        tmdbId: number;
+        title: string;
+        releaseDate: string;
+        posterUrl?: string;
+      }> = [];
+
+      if (apiRes.ok && apiRes.data) {
+        foundMovies = Array.isArray(apiRes.data.movies) ? apiRes.data.movies : [];
+      } else if (apiRes.isStaticFallback || !apiRes.data) {
+        // Direct CORS-safe Wikidata SPARQL fallback when running on static hosting
+        const sparqlLimit = Math.min(600, dateDiscoverLimit * 3);
+        const sparql = `SELECT ?tmdbId (COALESCE(?titleEn, ?titleMul) AS ?title) ?pub ?sitelinks WHERE { ?item wdt:P577 ?pub . hint:Prior hint:rangeSafe true . FILTER(?pub >= "${from}T00:00:00Z"^^xsd:dateTime && ?pub <= "${to}T23:59:59Z"^^xsd:dateTime) ?item wdt:P4947 ?tmdbId . OPTIONAL { ?item rdfs:label ?titleEn . FILTER(LANG(?titleEn) = "en") } OPTIONAL { ?item rdfs:label ?titleMul . FILTER(LANG(?titleMul) = "mul") } OPTIONAL { ?item wikibase:sitelinks ?sitelinks . } } ORDER BY DESC(?sitelinks) LIMIT ${sparqlLimit}`;
+        const wdRes = await fetch(
+          `https://query.wikidata.org/sparql?format=json&query=${encodeURIComponent(
+            sparql
+          )}`,
+          { headers: { Accept: 'application/sparql-results+json' } }
+        );
+        if (!wdRes.ok) {
+          throw new Error(
+            'Could not find movies for that release date range right now.'
+          );
+        }
+        const wdJson = (await wdRes.json()) as any;
+        const seen = new Set<number>();
+        for (const row of wdJson?.results?.bindings || []) {
+          const rawId = String(row?.tmdbId?.value || '').trim();
+          if (!/^\d{1,8}$/.test(rawId)) continue;
+          const idNum = Number(rawId);
+          if (!Number.isInteger(idNum) || idNum < 1 || seen.has(idNum)) continue;
+          seen.add(idNum);
+          const rawTitle = String(row?.title?.value || '').trim();
+          foundMovies.push({
+            tmdbId: idNum,
+            title: rawTitle && !/^Q\d+$/.test(rawTitle) ? rawTitle : `TMDB #${idNum}`,
+            releaseDate: String(row?.pub?.value || from).slice(0, 10),
+          });
+          if (foundMovies.length >= dateDiscoverLimit) break;
+        }
+      } else {
+        throw new Error(
+          apiRes.data?.error ||
+            'Could not find movies for that release date range.'
+        );
+      }
+
+      const rangeLabel = from === to ? from : `${from} to ${to}`;
+      setDateDiscoveredMovies(foundMovies);
+      setLastDiscoveredRangeLabel(rangeLabel);
+
+      const newIds = foundMovies
+        .map((m) => Number(m.tmdbId))
+        .filter((id) => id > 0 && !existingCatalogTmdbSet.has(id));
+      setDateSelectedTmdbIds(newIds);
+
+      if (foundMovies.length === 0) {
+        setStatusMessage(
+          `No TMDB movies found with a release date on ${rangeLabel}. Try expanding the date range.`
+        );
+        return;
+      }
+
+      if (autoUploadAllNew) {
+        if (newIds.length === 0) {
+          setStatusMessage(
+            `All ${foundMovies.length} movie(s) released on ${rangeLabel} are already in your catalog.`
+          );
+          return;
+        }
+        setIsDiscoveringByDate(false);
+        await handleRunTmdbBulkBatch(true, newIds);
+        return;
+      }
+
+      const skippedCount = foundMovies.length - newIds.length;
+      setStatusMessage(
+        `Found ${foundMovies.length} movie(s) released on ${rangeLabel} (${newIds.length} new${
+          skippedCount > 0 ? `, ${skippedCount} already in catalog` : ''
+        }).`
+      );
+    } catch (err: unknown) {
+      setErrorMessage(
+        err instanceof Error
+          ? err.message
+          : 'Failed to look up movies by release date.'
+      );
+    } finally {
+      setIsDiscoveringByDate(false);
+    }
+  };
+
+  const applyDateRangePreset = (preset: 'today' | 'yesterday' | '7d' | '30d') => {
+    const end = new Date();
+    const start = new Date();
+    if (preset === 'yesterday') {
+      start.setDate(start.getDate() - 1);
+      end.setDate(end.getDate() - 1);
+    } else if (preset === '7d') {
+      start.setDate(start.getDate() - 7);
+    } else if (preset === '30d') {
+      start.setDate(start.getDate() - 30);
+    }
+    setDateFromInput(formatLocalIsoDate(start));
+    setDateToInput(formatLocalIsoDate(end));
+  };
+
+  /**
+   * Bulk JustWatch Link Uploader (1 to 500 JustWatch movie URLs or titles).
+   * Uses 8-way concurrency, O(1) duplicate skipping (JustWatch URL, TMDB ID, Title),
+   * and 50-item atomic Firestore writeBatch commits.
+   */
+  const handleRunJustWatchBulkBatch = async (
+    autoPublishToFirestore: boolean
+  ) => {
+    const linksToProcess = parsedJustWatchLinks.slice(0, 500);
+    if (linksToProcess.length === 0) {
+      setErrorMessage(
+        'Paste one or more JustWatch movie links (e.g. https://www.justwatch.com/in/movie/pushpa-the-rule-part-2).'
+      );
+      return;
+    }
+
+    if (autoPublishToFirestore && (!currentUser || !isAdmin)) {
+      setErrorMessage(`Only ${ADMIN_EMAIL} can publish to the catalog.`);
+      return;
+    }
+
+    cancelTmdbBatchRef.current = false;
+    setIsTmdbBatchRunning(true);
+    setErrorMessage(null);
+    setStatusMessage(null);
+    setTmdbBatchTotal(linksToProcess.length);
+    setTmdbBatchCompleted(0);
+    setVisibleTmdbBatchCount(60);
+
+    const workingResults: BatchLinkResultItem[] = linksToProcess.map(
+      (rawLink, idx) => ({
+        index: idx,
+        rawInput: rawLink,
+        status: 'pending',
+      })
+    );
+    setTmdbBatchResults([...workingResults]);
 
     const knownTitleMap = new Map<string, MediaItem>();
     const knownTmdbMap = new Map<number, MediaItem>();
@@ -1221,7 +1918,7 @@ export const AdminStudioModal: React.FC<AdminStudioModalProps> = ({
     const registerKnownMovie = (m: MediaItem) => {
       const nt = m.title.trim().toLowerCase();
       if (nt) knownTitleMap.set(nt, m);
-      if (m.tmdbId && m.tmdbId !== 157336 && m.tmdbId !== 10000) {
+      if (m.tmdbId && m.tmdbId !== 10000) {
         knownTmdbMap.set(Number(m.tmdbId), m);
       }
       const njw = (m.justWatchUrl || '').trim().toLowerCase().replace(/\/+$/, '');
@@ -1229,23 +1926,200 @@ export const AdminStudioModal: React.FC<AdminStudioModalProps> = ({
     };
     catalog.forEach(registerKnownMovie);
 
-    const findFastDuplicate = (candidate: Partial<MediaItem>): MediaItem | undefined => {
-      if (candidate.tmdbId && candidate.tmdbId !== 157336 && candidate.tmdbId !== 10000) {
-        const byTmdb = knownTmdbMap.get(Number(candidate.tmdbId));
-        if (byTmdb) return byTmdb;
+    const pendingFirestoreWrites: Array<{
+      item: MediaItem;
+      serializedCredits: string;
+    }> = [];
+
+    let completedCount = 0;
+    let successCount = 0;
+    let failCount = 0;
+    let nextCursor = 0;
+    let lastUiFlushMs = 0;
+
+    const flushUiState = (force = false) => {
+      const now = Date.now();
+      if (force || now - lastUiFlushMs >= 300) {
+        lastUiFlushMs = now;
+        setTmdbBatchCompleted(completedCount);
+        setTmdbBatchResults([...workingResults]);
       }
-      const nt = (candidate.title || '').trim().toLowerCase();
-      if (nt) {
-        const byTitle = knownTitleMap.get(nt);
-        if (byTitle) return byTitle;
-      }
-      const njw = (candidate.justWatchUrl || '').trim().toLowerCase().replace(/\/+$/, '');
-      if (njw) {
-        const byJw = knownJwMap.get(njw);
-        if (byJw) return byJw;
-      }
-      return undefined;
     };
+
+    const flushFirestoreChunk = async (
+      chunk: Array<{ item: MediaItem; serializedCredits: string }>
+    ) => {
+      if (chunk.length === 0 || !currentUser || !isAdmin) return;
+      const batch = writeBatch(db);
+      for (const entry of chunk) {
+        const docRef = doc(db, 'catalog', entry.item.id);
+        batch.set(
+          docRef,
+          buildFirestoreMoviePayload(entry.item, entry.serializedCredits),
+          { merge: true }
+        );
+      }
+      await batch.commit();
+    };
+
+    const concurrency = Math.min(8, linksToProcess.length);
+
+    const worker = async () => {
+      while (!cancelTmdbBatchRef.current) {
+        const currentIndex = nextCursor;
+        nextCursor += 1;
+        if (currentIndex >= linksToProcess.length) break;
+
+        const targetLink = linksToProcess[currentIndex];
+        const normLink = targetLink.trim().toLowerCase().replace(/\/+$/, '');
+        const preExistingJw = knownJwMap.get(normLink);
+        if (preExistingJw) {
+          failCount += 1;
+          completedCount += 1;
+          workingResults[currentIndex] = {
+            ...workingResults[currentIndex],
+            status: 'error',
+            errorText: `Already in catalog: "${preExistingJw.title}"`,
+            draftItem: preExistingJw,
+          };
+          flushUiState(false);
+          continue;
+        }
+
+        workingResults[currentIndex] = {
+          ...workingResults[currentIndex],
+          status: 'extracting',
+        };
+        flushUiState(false);
+
+        try {
+          const isUrl = /^https?:\/\//i.test(targetLink) || /justwatch\.com/i.test(targetLink);
+          const { ok, data: extracted } = await safeApiFetchJson<any>(
+            '/api/justwatch/extract',
+            {
+              method: 'POST',
+              headers: { 'Content-Type': 'application/json' },
+              body: JSON.stringify(
+                isUrl ? { justWatchUrl: targetLink } : { title: targetLink }
+              ),
+            }
+          );
+
+          if (!ok || !extracted?.title) {
+            throw new Error(
+              extracted?.error || 'Could not extract movie from JustWatch link'
+            );
+          }
+
+          const { item, serializedCredits } = buildMediaItemFromExtractedData({
+            ...extracted,
+            justWatchUrl: extracted.justWatchUrl || (isUrl ? targetLink : ''),
+          });
+
+          const existingDuplicate =
+            (item.tmdbId && item.tmdbId !== 10000
+              ? knownTmdbMap.get(Number(item.tmdbId))
+              : undefined) ||
+            knownJwMap.get(
+              (item.justWatchUrl || '').trim().toLowerCase().replace(/\/+$/, '')
+            ) ||
+            knownTitleMap.get(item.title.trim().toLowerCase());
+
+          if (existingDuplicate) {
+            failCount += 1;
+            workingResults[currentIndex] = {
+              ...workingResults[currentIndex],
+              status: 'error',
+              errorText: `Duplicate skipped: "${existingDuplicate.title}" is already in catalog`,
+              extractedData: extracted,
+              draftItem: item,
+            };
+            continue;
+          }
+
+          registerKnownMovie(item);
+
+          if (autoPublishToFirestore) {
+            pendingFirestoreWrites.push({ item, serializedCredits });
+          }
+
+          successCount += 1;
+          workingResults[currentIndex] = {
+            ...workingResults[currentIndex],
+            status: autoPublishToFirestore ? 'published' : 'extracted',
+            extractedData: extracted,
+            draftItem: item,
+          };
+        } catch (err: unknown) {
+          failCount += 1;
+          workingResults[currentIndex] = {
+            ...workingResults[currentIndex],
+            status: 'error',
+            errorText:
+              err instanceof Error ? err.message : 'JustWatch lookup failed',
+          };
+        } finally {
+          completedCount += 1;
+          flushUiState(false);
+        }
+      }
+    };
+
+    await Promise.all(Array.from({ length: concurrency }, () => worker()));
+
+    if (autoPublishToFirestore && pendingFirestoreWrites.length > 0) {
+      try {
+        while (pendingFirestoreWrites.length > 0) {
+          const chunk = pendingFirestoreWrites.splice(0, 50);
+          await flushFirestoreChunk(chunk);
+        }
+      } catch (err) {
+        console.error('JustWatch bulk Firestore commit error:', err);
+        setErrorMessage(
+          'Some movies could not be committed to Firestore. Please retry.'
+        );
+      }
+    }
+
+    flushUiState(true);
+    setIsTmdbBatchRunning(false);
+    if (autoPublishToFirestore) {
+      setStatusMessage(
+        `JustWatch Bulk Upload Complete: ${successCount} of ${linksToProcess.length} movie(s) published to the live catalog.${
+          failCount > 0 ? ` (${failCount} skipped or failed)` : ''
+        }`
+      );
+    } else {
+      setStatusMessage(
+        `JustWatch Preview Ready: ${successCount} of ${linksToProcess.length} movie(s) fetched. Click "Publish All Ready" to save them.`
+      );
+    }
+  };
+
+  /**
+   * Publishes all previewed TMDB batch items in 50-item atomic Firestore batches
+   */
+  const handlePublishAllExtractedTmdbBatch = async () => {
+    if (!currentUser || !isAdmin) return;
+    const readyItems = tmdbBatchResults.filter(
+      (b) => b.status === 'extracted' && b.draftItem && b.extractedData
+    );
+    if (readyItems.length === 0) return;
+
+    setIsTmdbBatchRunning(true);
+    let publishedNow = 0;
+    const nextResults = [...tmdbBatchResults];
+
+    const knownTitleMap = new Map<string, MediaItem>();
+    const knownTmdbMap = new Map<number, MediaItem>();
+    const registerKnownMovie = (m: MediaItem) => {
+      const nt = m.title.trim().toLowerCase();
+      if (nt) knownTitleMap.set(nt, m);
+      if (m.tmdbId && m.tmdbId !== 10000) {
+        knownTmdbMap.set(Number(m.tmdbId), m);
+      }
+    };
+    catalog.forEach(registerKnownMovie);
 
     const writesToCommit: Array<{
       item: MediaItem;
@@ -1258,14 +2132,16 @@ export const AdminStudioModal: React.FC<AdminStudioModalProps> = ({
         const { item, serializedCredits } = buildMediaItemFromExtractedData(
           entry.extractedData
         );
-        const existingDuplicate = findFastDuplicate(item);
-        if (existingDuplicate) {
+        const dup =
+          knownTmdbMap.get(Number(item.tmdbId)) ||
+          knownTitleMap.get(item.title.trim().toLowerCase());
+        if (dup) {
           const targetIdx = nextResults.findIndex((b) => b.index === entry.index);
           if (targetIdx !== -1) {
             nextResults[targetIdx] = {
               ...nextResults[targetIdx],
               status: 'error',
-              errorText: `Duplicate skipped: "${existingDuplicate.title}" is already in catalog`,
+              errorText: `Duplicate skipped: "${dup.title}" is already in catalog`,
             };
           }
           continue;
@@ -1277,7 +2153,7 @@ export const AdminStudioModal: React.FC<AdminStudioModalProps> = ({
           batchIndex: entry.index,
         });
       } catch {
-        // Continue
+        // Continue to next item
       }
     }
 
@@ -1304,93 +2180,15 @@ export const AdminStudioModal: React.FC<AdminStudioModalProps> = ({
         await batch.commit();
       }
     } catch (err) {
-      console.error('Failed to commit extracted batch:', err);
+      console.error('Failed to commit TMDB batch:', err);
+      setErrorMessage('Failed to commit one or more movies to Firestore.');
     }
 
-    setBatchResults(nextResults);
-    setIsBatchRunning(false);
+    setTmdbBatchResults(nextResults);
+    setIsTmdbBatchRunning(false);
     setStatusMessage(
-      `Published ${publishedNow} extracted movie(s) to the live catalog!`
+      `Published ${publishedNow} TMDB movie(s) to the live catalog!`
     );
-  };
-
-  const handleExtractFromJustWatch = async (
-    overrideUrl?: string,
-    overrideTitle?: string,
-    overrideType?: TMDBMediaType,
-    openPreviewAfter = false
-  ) => {
-    const targetUrl =
-      overrideUrl !== undefined ? overrideUrl.trim() : justWatchUrl.trim();
-    const targetTitle =
-      overrideTitle !== undefined ? overrideTitle.trim() : title.trim();
-
-    if (!targetUrl && !targetTitle) {
-      setErrorMessage(
-        'Paste a JustWatch link or select a movie/show from JustWatch first.'
-      );
-      return;
-    }
-
-    // If user pasted multiple links (comma, space, or newline separated) into the single URL box, automatically extract & publish all!
-    if (overrideUrl === undefined) {
-      const splitList = parseBulkJustWatchLinks(targetUrl);
-      if (splitList.length > 1) {
-        setMultiLinksInput(splitList.join(',\n'));
-        setJustWatchUrl('');
-        await handleRunMultiLinkBatch(true, splitList);
-        return;
-      }
-    }
-
-    setIsExtractingJw(true);
-    setErrorMessage(null);
-    setStatusMessage(null);
-
-    try {
-      const { ok, data } = await safeApiFetchJson<any>(
-        '/api/justwatch/extract',
-        {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({
-            justWatchUrl: targetUrl,
-            title: targetTitle,
-            mediaType: overrideType,
-          }),
-        }
-      );
-
-      if (!ok || !data) {
-        setErrorMessage(
-          data?.error || 'Could not extract details from JustWatch.'
-        );
-        return;
-      }
-
-      applyExtractedDataToForm(data);
-
-      if (openPreviewAfter) {
-        setShowLivePreview(true);
-      } else {
-        formRef.current?.scrollIntoView({ behavior: 'smooth', block: 'start' });
-      }
-
-      const castCount = Array.isArray(data.credits)
-        ? data.credits.filter((c: PersonCredit) => c.role === 'ACTOR').length
-        : 0;
-      const dirCount = Array.isArray(data.credits)
-        ? data.credits.filter((c: PersonCredit) => c.role === 'DIRECTOR').length
-        : 0;
-
-      setStatusMessage(
-        `Loaded "${data.title}" (${data.releaseYear}) — ${dirCount} Director(s), ${castCount} Cast Members with Photos & Embed Stream!`
-      );
-    } catch {
-      setErrorMessage('Network error while extracting from JustWatch.');
-    } finally {
-      setIsExtractingJw(false);
-    }
   };
 
   const buildDraftMediaItemFromForm = (): MediaItem | null => {
@@ -1460,7 +2258,7 @@ export const AdminStudioModal: React.FC<AdminStudioModalProps> = ({
       },
     };
 
-    return {
+    const builtDraft: MediaItem = {
       ...fallbackSeed,
       backdropUrl: (
         backdropUrl.trim() ||
@@ -1473,6 +2271,44 @@ export const AdminStudioModal: React.FC<AdminStudioModalProps> = ({
         createPosterDataUri(fallbackSeed)
       ).slice(0, 2048),
     };
+
+    const resolvedDubs =
+      dubbedTracks.length > 0
+        ? dubbedTracks
+        : buildDefaultDubbedTracksForItem(builtDraft);
+    builtDraft.dubbedTracks = resolvedDubs;
+    try {
+      const rawDubJson = JSON.stringify(resolvedDubs.slice(0, 14));
+      builtDraft.dubbedAudioJson =
+        rawDubJson.length <= 24000 ? rawDubJson : '[]';
+    } catch {
+      builtDraft.dubbedAudioJson = '[]';
+    }
+
+    const cleanDirectUrl = directStreamUrl.trim().slice(0, 2048);
+    if (cleanDirectUrl) {
+      builtDraft.directStreamUrl = cleanDirectUrl;
+    }
+    const cleanQ = directQualities.filter((q) => q.url.trim());
+    const cleanA = directAudioSources.filter((a) => a.url.trim());
+    const cleanS = directSubtitles.filter((s) => s.url.trim());
+    if (cleanQ.length > 0) builtDraft.directQualities = cleanQ;
+    if (cleanA.length > 0) builtDraft.directAudioSources = cleanA;
+    if (cleanS.length > 0) builtDraft.directSubtitles = cleanS;
+    if (cleanQ.length > 0 || cleanA.length > 0 || cleanS.length > 0) {
+      try {
+        const cfgStr = JSON.stringify({
+          qualities: cleanQ.slice(0, 8),
+          audioSources: cleanA.slice(0, 10),
+          subtitles: cleanS.slice(0, 12),
+        });
+        builtDraft.directStreamConfigJson = cfgStr.length <= 24000 ? cfgStr : '{}';
+      } catch {
+        builtDraft.directStreamConfigJson = '{}';
+      }
+    }
+
+    return builtDraft;
   };
 
   const toggleGenre = (genre: Genre) => {
@@ -1499,7 +2335,7 @@ export const AdminStudioModal: React.FC<AdminStudioModalProps> = ({
 
     if (!title.trim()) {
       setErrorMessage(
-        'Please enter a Movie title (or select one from JustWatch).'
+        'Fetch a movie using a TMDB ID above first.'
       );
       return;
     }
@@ -1602,10 +2438,6 @@ export const AdminStudioModal: React.FC<AdminStudioModalProps> = ({
 
   const currentDraftPreviewItem =
     showLivePreview && title.trim() ? buildDraftMediaItemFromForm() : null;
-
-  const extractedReadyCount = batchResults.filter(
-    (b) => b.status === 'extracted'
-  ).length;
 
   return (
     <AnimatePresence>
@@ -2285,137 +3117,728 @@ export const AdminStudioModal: React.FC<AdminStudioModalProps> = ({
                   )}
 
                   {/* =========================================================
-                      MULTI-JUSTWATCH LINK BATCH IMPORTER (UP TO 500 COMMA-SEPARATED LINKS)
+                      MOVIE UPLOADER (TMDB IDs + RELEASE DATE + BULK JUSTWATCH)
                   ========================================================= */}
-                  <div className="rounded-2xl bg-[#14161D] border border-[#FFC400]/45 p-4 sm:p-6 space-y-4 shadow-xl">
-                    <div className="flex flex-wrap items-center justify-between gap-3">
-                      <div className="space-y-0.5">
+                  <div className="rounded-2xl bg-[#14161D] border border-[#E50000]/40 p-4 sm:p-6 space-y-4">
+                    <div className="flex flex-col lg:flex-row lg:items-center justify-between gap-3">
+                      <div className="space-y-1 min-w-0">
                         <div className="flex items-center gap-2">
-                          <Layers className="w-4 h-4 text-[#FFC400]" />
+                          {tmdbUploadMode === 'date' ? (
+                            <Calendar className="w-4 h-4 text-[#E50000] shrink-0" />
+                          ) : tmdbUploadMode === 'justwatch' ? (
+                            <Link2 className="w-4 h-4 text-[#E50000] shrink-0" />
+                          ) : (
+                            <Hash className="w-4 h-4 text-[#E50000] shrink-0" />
+                          )}
                           <h3 className="text-sm sm:text-base font-bold text-white font-display">
-                            Multi-Link JustWatch Batch Importer (Up to 500 Comma-Separated Links at Once)
+                            {tmdbUploadMode === 'justwatch'
+                              ? 'Bulk JustWatch Link Uploader'
+                              : 'Upload Movies by TMDB ID'}
                           </h3>
                         </div>
                         <p className="text-xs text-[#A7A9B4]">
-                          Paste up to 500 JustWatch movie or TV show links separated by commas (<code className="text-[#FFC400]">,</code>) or new lines to extract and publish them all in one go.
+                          {tmdbUploadMode === 'date'
+                            ? 'Select a release date (From and To) to automatically discover and upload all TMDB movies released during those dates.'
+                            : tmdbUploadMode === 'justwatch'
+                            ? 'Paste 1 to 500 JustWatch movie links (one per line or comma-separated) to extract posters, cast, TMDB IDs, and publish automatically.'
+                            : 'Enter a single TMDB Movie ID, paste up to 500 IDs, pick a release date range, or import bulk JustWatch links.'}
                         </p>
                       </div>
 
-                      <div className="flex items-center gap-3 text-xs font-mono-tabular">
-                        <span className="text-[#FFC400] font-bold">
-                          {parsedMultiLinks.length} / 500 links detected
-                        </span>
-                        {multiLinksInput && (
-                          <button
-                            type="button"
-                            disabled={isBatchRunning}
-                            onClick={() => {
-                              setMultiLinksInput('');
-                              setBatchResults([]);
-                            }}
-                            className="text-[#A7A9B4] hover:text-white underline cursor-pointer"
-                          >
-                            Clear All
-                          </button>
-                        )}
+                      {/* Segmented Single / Bulk / By Date / JustWatch Switch */}
+                      <div className="inline-flex flex-wrap items-center gap-1 p-1 rounded-xl bg-[#08090D] border border-[#292C35] self-start lg:self-auto shrink-0">
+                        <button
+                          type="button"
+                          disabled={isTmdbBatchRunning || isDiscoveringByDate}
+                          onClick={() => setTmdbUploadMode('single')}
+                          className={`px-3 py-1.5 rounded-lg text-xs font-semibold transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
+                            tmdbUploadMode === 'single'
+                              ? 'bg-[#E50000] text-white'
+                              : 'text-[#A7A9B4] hover:text-white'
+                          }`}
+                        >
+                          Single ID
+                        </button>
+                        <button
+                          type="button"
+                          disabled={isTmdbBatchRunning || isDiscoveringByDate}
+                          onClick={() => setTmdbUploadMode('bulk')}
+                          className={`px-3 py-1.5 rounded-lg text-xs font-semibold transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
+                            tmdbUploadMode === 'bulk'
+                              ? 'bg-[#E50000] text-white'
+                              : 'text-[#A7A9B4] hover:text-white'
+                          }`}
+                        >
+                          Bulk IDs
+                        </button>
+                        <button
+                          type="button"
+                          disabled={isTmdbBatchRunning || isDiscoveringByDate}
+                          onClick={() => setTmdbUploadMode('date')}
+                          className={`px-3 py-1.5 rounded-lg text-xs font-semibold transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
+                            tmdbUploadMode === 'date'
+                              ? 'bg-[#E50000] text-white'
+                              : 'text-[#A7A9B4] hover:text-white'
+                          }`}
+                        >
+                          By Date
+                        </button>
+                        <button
+                          type="button"
+                          disabled={isTmdbBatchRunning || isDiscoveringByDate}
+                          onClick={() => setTmdbUploadMode('justwatch')}
+                          className={`px-3 py-1.5 rounded-lg text-xs font-semibold transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
+                            tmdbUploadMode === 'justwatch'
+                              ? 'bg-[#E50000] text-white'
+                              : 'text-[#A7A9B4] hover:text-white'
+                          }`}
+                        >
+                          JustWatch Links
+                        </button>
                       </div>
                     </div>
 
-                    <textarea
-                      rows={4}
-                      value={multiLinksInput}
-                      disabled={isBatchRunning}
-                      onChange={(e) => setMultiLinksInput(e.target.value)}
-                      placeholder="Paste up to 500 comma-separated JustWatch URLs here, e.g.:&#10;https://www.justwatch.com/in/movie/interstellar, https://www.justwatch.com/in/tv-show/breaking-bad, https://www.justwatch.com/in/movie/dune-part-two"
-                      className="w-full p-3.5 rounded-xl bg-[#08090D] border border-[#292C35] text-xs sm:text-sm text-white placeholder:text-[#747784] focus:outline-none focus:border-[#FFC400] font-mono-tabular leading-relaxed"
-                    />
+                    {tmdbUploadMode === 'single' ? (
+                      <div className="flex flex-col sm:flex-row gap-2.5">
+                        <input
+                          type="text"
+                          inputMode="numeric"
+                          value={singleTmdbIdInput}
+                          disabled={isExtractingSingleTmdb}
+                          onChange={(e) => setSingleTmdbIdInput(e.target.value)}
+                          onPaste={(e) => {
+                            const pasted = e.clipboardData?.getData('text') || '';
+                            const parsed = parseBulkTmdbIds(pasted);
+                            if (parsed.ids.length > 1) {
+                              e.preventDefault();
+                              setTmdbUploadMode('bulk');
+                              setBulkTmdbIdsInput(parsed.ids.join('\n'));
+                              setSingleTmdbIdInput('');
+                            }
+                          }}
+                          onKeyDown={(e) => {
+                            if (e.key === 'Enter') {
+                              e.preventDefault();
+                              void handleSingleTmdbUpload(false);
+                            }
+                          }}
+                          placeholder="e.g. 157336 (or paste multiple IDs separated by commas/lines)"
+                          className="flex-1 min-h-[44px] px-4 rounded-xl bg-[#08090D] border border-[#292C35] text-xs sm:text-sm text-white placeholder:text-[#747784] focus:outline-none focus:border-[#E50000] font-mono-tabular"
+                        />
 
-                    <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
-                      <div className="text-[11px] text-[#747784] min-w-0">
-                        Automatically extracts Title, Year, Synopsis, Poster, Backdrop, Cast Photos, Verified Stream &amp; Runtime for every link.
-                      </div>
-
-                      <div className="flex flex-wrap items-center gap-2.5 w-full sm:w-auto">
-                        {isBatchRunning ? (
+                        <div className="flex items-center gap-2 shrink-0">
                           <button
                             type="button"
-                            onClick={() => {
-                              cancelBatchRef.current = true;
-                            }}
-                            className="min-h-[42px] w-full sm:w-auto justify-center px-4 py-2 rounded-xl bg-red-500/20 hover:bg-red-500/30 border border-red-500/40 text-red-200 text-xs font-bold flex items-center gap-2 cursor-pointer"
+                            disabled={
+                              isExtractingSingleTmdb || !singleTmdbIdInput.trim()
+                            }
+                            onClick={() => void handleSingleTmdbUpload(false)}
+                            className="min-h-[44px] flex-1 sm:flex-none px-4 py-2 rounded-xl bg-[#08090D] hover:bg-[#252832] border border-[#292C35] text-xs font-semibold text-white flex items-center justify-center gap-1.5 transition-colors whitespace-nowrap shrink-0 cursor-pointer disabled:opacity-50"
                           >
-                            <X className="w-4 h-4 shrink-0" />
-                            <span>
-                              Stop Batch ({batchCompletedCount}/{batchTotalCount})
+                            {isExtractingSingleTmdb ? (
+                              <Loader2 className="w-4 h-4 animate-spin text-[#E50000]" />
+                            ) : (
+                              <Eye className="w-4 h-4 text-[#A7A9B4]" />
+                            )}
+                            <span>Fetch &amp; Edit</span>
+                          </button>
+
+                          <button
+                            type="button"
+                            disabled={
+                              isExtractingSingleTmdb || !singleTmdbIdInput.trim()
+                            }
+                            onClick={() => void handleSingleTmdbUpload(true)}
+                            className="min-h-[44px] flex-1 sm:flex-none px-4 py-2 rounded-xl bg-[#E50000] hover:bg-[#CC0000] text-white text-xs sm:text-sm font-bold flex items-center justify-center gap-1.5 transition-colors whitespace-nowrap shrink-0 cursor-pointer disabled:opacity-50"
+                          >
+                            {isExtractingSingleTmdb ? (
+                              <Loader2 className="w-4 h-4 animate-spin" />
+                            ) : (
+                              <Upload className="w-4 h-4" />
+                            )}
+                            <span>Upload Now</span>
+                          </button>
+                        </div>
+                      </div>
+                    ) : tmdbUploadMode === 'bulk' ? (
+                      <div className="space-y-3">
+                        <div className="flex flex-wrap items-center justify-between gap-2 text-xs text-[#A7A9B4] font-mono-tabular">
+                          <div className="flex flex-wrap items-center gap-2">
+                            <span className="text-white font-semibold">
+                              {parsedTmdbBulk.ids.length} / 500 IDs detected
                             </span>
-                          </button>
-                        ) : (
-                          <>
-                            <button
-                              type="button"
-                              disabled={parsedMultiLinks.length === 0}
-                              onClick={() => handleRunMultiLinkBatch(false)}
-                              className="min-h-[42px] w-full sm:w-auto justify-center px-4 py-2 rounded-xl bg-[#08090D] hover:bg-[#252832] border border-[#292C35] text-xs font-bold text-white flex items-center gap-2 cursor-pointer transition-colors disabled:opacity-50"
-                            >
-                              <Eye className="w-4 h-4 text-[#FFC400] shrink-0" />
-                              <span>
-                                Extract All ({parsedMultiLinks.length}) for Preview
-                              </span>
-                            </button>
+                            {tmdbBulkAlreadyInCatalogCount > 0 && (
+                              <>
+                                <span aria-hidden="true">·</span>
+                                <span className="text-amber-400">
+                                  {tmdbBulkAlreadyInCatalogCount} already in catalog (will skip)
+                                </span>
+                              </>
+                            )}
+                          </div>
 
+                          {bulkTmdbIdsInput && (
                             <button
                               type="button"
-                              disabled={parsedMultiLinks.length === 0}
-                              onClick={() => handleRunMultiLinkBatch(true)}
-                              className="min-h-[42px] w-full sm:w-auto justify-center px-5 py-2 rounded-xl bg-[#FFC400] hover:bg-[#FFD54A] text-[#08090D] text-xs sm:text-sm font-bold flex items-center gap-2 cursor-pointer shadow-lg shadow-[#FFC400]/20 transition-colors disabled:opacity-50"
+                              disabled={isTmdbBatchRunning}
+                              onClick={() => {
+                                setBulkTmdbIdsInput('');
+                                setTmdbBatchResults([]);
+                              }}
+                              className="text-[#A7A9B4] hover:text-white underline cursor-pointer whitespace-nowrap"
                             >
-                              <Sparkles className="w-4 h-4 shrink-0" />
-                              <span>
-                                Extract &amp; Publish All ({parsedMultiLinks.length}) to App
-                              </span>
+                              Clear
                             </button>
-                          </>
+                          )}
+                        </div>
+
+                        <textarea
+                          rows={4}
+                          value={bulkTmdbIdsInput}
+                          disabled={isTmdbBatchRunning}
+                          onChange={(e) => setBulkTmdbIdsInput(e.target.value)}
+                          placeholder={
+                            'Paste TMDB Movie IDs line-separated or comma-separated, e.g.:\n157336, 27205, 693134\n533535\n1184918'
+                          }
+                          className="w-full p-3.5 rounded-xl bg-[#08090D] border border-[#292C35] text-xs sm:text-sm text-white placeholder:text-[#747784] focus:outline-none focus:border-[#E50000] font-mono-tabular leading-relaxed"
+                        />
+
+                        {parsedTmdbBulk.invalidTokens.length > 0 && (
+                          <p className="text-[11px] text-amber-400 font-mono-tabular">
+                            Ignored non-ID entries: {parsedTmdbBulk.invalidTokens.join(', ')}
+                          </p>
+                        )}
+
+                        <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+                          <p className="text-[11px] text-[#747784] min-w-0">
+                            Supports commas, new lines, spaces, or TMDB movie URLs. Duplicates are skipped automatically.
+                          </p>
+
+                          <div className="flex flex-wrap items-center gap-2.5 w-full sm:w-auto">
+                            {isTmdbBatchRunning ? (
+                              <button
+                                type="button"
+                                onClick={() => {
+                                  cancelTmdbBatchRef.current = true;
+                                }}
+                                className="min-h-[42px] w-full sm:w-auto justify-center px-4 py-2 rounded-xl bg-red-500/20 hover:bg-red-500/30 border border-red-500/40 text-red-200 text-xs font-bold flex items-center gap-2 cursor-pointer whitespace-nowrap shrink-0"
+                              >
+                                <X className="w-4 h-4 shrink-0" />
+                                <span className="font-mono-tabular">
+                                  Stop Batch ({tmdbBatchCompleted}/{tmdbBatchTotal})
+                                </span>
+                              </button>
+                            ) : (
+                              <>
+                                <button
+                                  type="button"
+                                  disabled={parsedTmdbBulk.ids.length === 0}
+                                  onClick={() => void handleRunTmdbBulkBatch(false)}
+                                  className="min-h-[42px] w-full sm:w-auto justify-center px-4 py-2 rounded-xl bg-[#08090D] hover:bg-[#252832] border border-[#292C35] text-xs font-semibold text-white flex items-center gap-2 cursor-pointer transition-colors whitespace-nowrap shrink-0 disabled:opacity-50"
+                                >
+                                  <Eye className="w-4 h-4 text-[#A7A9B4] shrink-0" />
+                                  <span className="font-mono-tabular">
+                                    Preview All ({parsedTmdbBulk.ids.length})
+                                  </span>
+                                </button>
+
+                                <button
+                                  type="button"
+                                  disabled={parsedTmdbBulk.ids.length === 0}
+                                  onClick={() => void handleRunTmdbBulkBatch(true)}
+                                  className="min-h-[42px] w-full sm:w-auto justify-center px-5 py-2 rounded-xl bg-[#E50000] hover:bg-[#CC0000] text-white text-xs sm:text-sm font-bold flex items-center gap-2 cursor-pointer transition-colors whitespace-nowrap shrink-0 disabled:opacity-50"
+                                >
+                                  <Upload className="w-4 h-4 shrink-0" />
+                                  <span className="font-mono-tabular">
+                                    Upload &amp; Publish All ({parsedTmdbBulk.ids.length})
+                                  </span>
+                                </button>
+                              </>
+                            )}
+                          </div>
+                        </div>
+                      </div>
+                    ) : tmdbUploadMode === 'date' ? (
+                      /* Release Date Range (From -> To) Discovery & Auto-Upload */
+                      <div className="space-y-4">
+                        <div className="flex flex-wrap items-center justify-between gap-2">
+                          <span className="text-xs text-[#A7A9B4]">
+                            Quick ranges:
+                          </span>
+                          <div className="flex flex-wrap items-center gap-1.5">
+                            {(
+                              [
+                                { id: 'today', label: 'Today' },
+                                { id: 'yesterday', label: 'Yesterday' },
+                                { id: '7d', label: 'Last 7 Days' },
+                                { id: '30d', label: 'Last 30 Days' },
+                              ] as const
+                            ).map((preset) => (
+                              <button
+                                key={preset.id}
+                                type="button"
+                                disabled={isDiscoveringByDate || isTmdbBatchRunning}
+                                onClick={() => applyDateRangePreset(preset.id)}
+                                className="px-2.5 py-1 rounded-lg bg-[#08090D] hover:bg-[#252832] border border-[#292C35] text-[11px] font-medium text-[#A7A9B4] hover:text-white transition-colors whitespace-nowrap cursor-pointer disabled:opacity-50"
+                              >
+                                {preset.label}
+                              </button>
+                            ))}
+                          </div>
+                        </div>
+
+                        <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
+                          <label className="space-y-1.5 block">
+                            <span className="text-xs font-medium text-[#A7A9B4]">
+                              From Date
+                            </span>
+                            <input
+                              type="date"
+                              value={dateFromInput}
+                              disabled={isDiscoveringByDate || isTmdbBatchRunning}
+                              onChange={(e) => {
+                                const val = e.target.value;
+                                setDateFromInput(val);
+                                if (val && dateToInput && val > dateToInput) {
+                                  setDateToInput(val);
+                                }
+                              }}
+                              className="w-full min-h-[42px] px-3.5 rounded-xl bg-[#08090D] border border-[#292C35] text-xs sm:text-sm text-white font-mono-tabular focus:outline-none focus:border-[#E50000] [color-scheme:dark]"
+                            />
+                          </label>
+
+                          <label className="space-y-1.5 block">
+                            <span className="text-xs font-medium text-[#A7A9B4]">
+                              To Date
+                            </span>
+                            <input
+                              type="date"
+                              value={dateToInput}
+                              min={dateFromInput || undefined}
+                              disabled={isDiscoveringByDate || isTmdbBatchRunning}
+                              onChange={(e) => setDateToInput(e.target.value)}
+                              className="w-full min-h-[42px] px-3.5 rounded-xl bg-[#08090D] border border-[#292C35] text-xs sm:text-sm text-white font-mono-tabular focus:outline-none focus:border-[#E50000] [color-scheme:dark]"
+                            />
+                          </label>
+
+                          <label className="space-y-1.5 block">
+                            <span className="text-xs font-medium text-[#A7A9B4]">
+                              Max Movies
+                            </span>
+                            <select
+                              value={dateDiscoverLimit}
+                              disabled={isDiscoveringByDate || isTmdbBatchRunning}
+                              onChange={(e) =>
+                                setDateDiscoverLimit(Number(e.target.value))
+                              }
+                              className="w-full min-h-[42px] px-3.5 rounded-xl bg-[#08090D] border border-[#292C35] text-xs sm:text-sm text-white font-mono-tabular focus:outline-none focus:border-[#E50000]"
+                            >
+                              <option value={50}>Up to 50 movies</option>
+                              <option value={100}>Up to 100 movies</option>
+                              <option value={150}>Up to 150 movies</option>
+                              <option value={250}>Up to 250 movies</option>
+                            </select>
+                          </label>
+                        </div>
+
+                        <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+                          <p className="text-[11px] text-[#747784] min-w-0">
+                            Pick the same From &amp; To date for a single day, or a range up to 1 year. Existing catalog movies are skipped automatically.
+                          </p>
+
+                          <div className="flex flex-wrap items-center gap-2.5 w-full sm:w-auto">
+                            {isTmdbBatchRunning ? (
+                              <button
+                                type="button"
+                                onClick={() => {
+                                  cancelTmdbBatchRef.current = true;
+                                }}
+                                className="min-h-[42px] w-full sm:w-auto justify-center px-4 py-2 rounded-xl bg-red-500/20 hover:bg-red-500/30 border border-red-500/40 text-red-200 text-xs font-bold flex items-center gap-2 cursor-pointer whitespace-nowrap shrink-0"
+                              >
+                                <X className="w-4 h-4 shrink-0" />
+                                <span className="font-mono-tabular">
+                                  Stop Batch ({tmdbBatchCompleted}/{tmdbBatchTotal})
+                                </span>
+                              </button>
+                            ) : (
+                              <>
+                                <button
+                                  type="button"
+                                  disabled={
+                                    isDiscoveringByDate ||
+                                    !dateFromInput ||
+                                    !dateToInput
+                                  }
+                                  onClick={() =>
+                                    void handleDiscoverMoviesByDate(false)
+                                  }
+                                  className="min-h-[42px] w-full sm:w-auto justify-center px-4 py-2 rounded-xl bg-[#08090D] hover:bg-[#252832] border border-[#292C35] text-xs font-semibold text-white flex items-center gap-2 cursor-pointer transition-colors whitespace-nowrap shrink-0 disabled:opacity-50"
+                                >
+                                  {isDiscoveringByDate ? (
+                                    <Loader2 className="w-4 h-4 animate-spin text-[#E50000] shrink-0" />
+                                  ) : (
+                                    <Eye className="w-4 h-4 text-[#A7A9B4] shrink-0" />
+                                  )}
+                                  <span>Find Movies</span>
+                                </button>
+
+                                <button
+                                  type="button"
+                                  disabled={
+                                    isDiscoveringByDate ||
+                                    !dateFromInput ||
+                                    !dateToInput
+                                  }
+                                  onClick={() =>
+                                    void handleDiscoverMoviesByDate(true)
+                                  }
+                                  className="min-h-[42px] w-full sm:w-auto justify-center px-5 py-2 rounded-xl bg-[#E50000] hover:bg-[#CC0000] text-white text-xs sm:text-sm font-bold flex items-center gap-2 cursor-pointer transition-colors whitespace-nowrap shrink-0 disabled:opacity-50"
+                                >
+                                  {isDiscoveringByDate ? (
+                                    <Loader2 className="w-4 h-4 animate-spin shrink-0" />
+                                  ) : (
+                                    <Upload className="w-4 h-4 shrink-0" />
+                                  )}
+                                  <span>Find &amp; Upload All</span>
+                                </button>
+                              </>
+                            )}
+                          </div>
+                        </div>
+
+                        {/* Discovered Release List (Selectable Preview before Uploading) */}
+                        {dateDiscoveredMovies.length > 0 && !isTmdbBatchRunning && (
+                          <div className="pt-3 border-t border-[#292C35] space-y-3">
+                            <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
+                              <div className="flex flex-wrap items-center gap-2 text-[#A7A9B4] font-mono-tabular">
+                                <span className="text-white font-semibold">
+                                  {dateDiscoveredMovies.length} movies ({lastDiscoveredRangeLabel})
+                                </span>
+                                <span aria-hidden="true">·</span>
+                                <span className="text-emerald-400">
+                                  {dateSelectedTmdbIds.length} selected
+                                </span>
+                              </div>
+
+                              <div className="flex items-center gap-3 text-xs">
+                                <button
+                                  type="button"
+                                  onClick={() =>
+                                    setDateSelectedTmdbIds(
+                                      dateDiscoveredMovies
+                                        .map((m) => m.tmdbId)
+                                        .filter(
+                                          (id) => !existingCatalogTmdbSet.has(id)
+                                        )
+                                    )
+                                  }
+                                  className="text-[#A7A9B4] hover:text-white underline cursor-pointer whitespace-nowrap"
+                                >
+                                  Select All New
+                                </button>
+                                <button
+                                  type="button"
+                                  onClick={() => setDateSelectedTmdbIds([])}
+                                  className="text-[#A7A9B4] hover:text-white underline cursor-pointer whitespace-nowrap"
+                                >
+                                  Clear
+                                </button>
+                              </div>
+                            </div>
+
+                            <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-2 max-h-[220px] overflow-y-auto pr-1">
+                              {dateDiscoveredMovies.map((movie) => {
+                                const alreadyInCatalog =
+                                  existingCatalogTmdbSet.has(movie.tmdbId);
+                                const isChecked = dateSelectedTmdbIds.includes(
+                                  movie.tmdbId
+                                );
+                                return (
+                                  <label
+                                    key={`date-found-${movie.tmdbId}`}
+                                    className={`rounded-xl bg-[#08090D] border px-3 py-2 flex items-center gap-2.5 transition-colors ${
+                                      alreadyInCatalog
+                                        ? 'border-[#292C35] opacity-60 cursor-not-allowed'
+                                        : isChecked
+                                        ? 'border-[#E50000]/60 cursor-pointer'
+                                        : 'border-[#292C35] hover:border-[#3A3E4A] cursor-pointer'
+                                    }`}
+                                  >
+                                    <input
+                                      type="checkbox"
+                                      disabled={alreadyInCatalog}
+                                      checked={!alreadyInCatalog && isChecked}
+                                      onChange={(e) => {
+                                        if (e.target.checked) {
+                                          setDateSelectedTmdbIds((prev) =>
+                                            prev.includes(movie.tmdbId)
+                                              ? prev
+                                              : [...prev, movie.tmdbId]
+                                          );
+                                        } else {
+                                          setDateSelectedTmdbIds((prev) =>
+                                            prev.filter((id) => id !== movie.tmdbId)
+                                          );
+                                        }
+                                      }}
+                                      className="accent-[#E50000] w-3.5 h-3.5 shrink-0"
+                                    />
+                                    <div className="min-w-0 flex-1">
+                                      <p className="text-xs font-semibold text-white truncate">
+                                        {movie.title}
+                                      </p>
+                                      <p className="text-[11px] text-[#A7A9B4] font-mono-tabular truncate">
+                                        {movie.releaseDate} · #{movie.tmdbId}
+                                        {alreadyInCatalog ? ' · In catalog' : ''}
+                                      </p>
+                                    </div>
+                                  </label>
+                                );
+                              })}
+                            </div>
+
+                            <div className="flex flex-wrap items-center justify-end gap-2">
+                              <button
+                                type="button"
+                                disabled={dateSelectedTmdbIds.length === 0}
+                                onClick={() =>
+                                  void handleRunTmdbBulkBatch(
+                                    false,
+                                    dateSelectedTmdbIds
+                                  )
+                                }
+                                className="min-h-[38px] px-4 py-1.5 rounded-xl bg-[#08090D] hover:bg-[#252832] border border-[#292C35] text-xs font-semibold text-white flex items-center gap-1.5 cursor-pointer whitespace-nowrap shrink-0 disabled:opacity-50"
+                              >
+                                <Eye className="w-3.5 h-3.5 text-[#A7A9B4]" />
+                                <span className="font-mono-tabular">
+                                  Preview Selected ({dateSelectedTmdbIds.length})
+                                </span>
+                              </button>
+                              <button
+                                type="button"
+                                disabled={dateSelectedTmdbIds.length === 0}
+                                onClick={() =>
+                                  void handleRunTmdbBulkBatch(
+                                    true,
+                                    dateSelectedTmdbIds
+                                  )
+                                }
+                                className="min-h-[38px] px-4 py-1.5 rounded-xl bg-[#E50000] hover:bg-[#CC0000] text-white text-xs font-bold flex items-center gap-1.5 cursor-pointer whitespace-nowrap shrink-0 disabled:opacity-50"
+                              >
+                                <Upload className="w-3.5 h-3.5" />
+                                <span className="font-mono-tabular">
+                                  Upload Selected ({dateSelectedTmdbIds.length})
+                                </span>
+                              </button>
+                            </div>
+                          </div>
                         )}
                       </div>
-                    </div>
+                    ) : (
+                      /* Bulk JustWatch Movie Slugs & Links Uploader (Auto-prefixed Base URL) */
+                      <div className="space-y-3">
+                        <div className="flex flex-wrap items-center justify-between gap-2 text-xs text-[#A7A9B4] font-mono-tabular">
+                          <div className="flex flex-wrap items-center gap-2">
+                            <span className="text-white font-semibold">
+                              {parsedJustWatchLinks.length} / 500 movies ready
+                            </span>
+                            {justWatchAlreadyInCatalogCount > 0 && (
+                              <>
+                                <span aria-hidden="true">·</span>
+                                <span className="text-amber-400">
+                                  {justWatchAlreadyInCatalogCount} already in catalog (will skip)
+                                </span>
+                              </>
+                            )}
+                          </div>
 
-                    {/* Batch Progress & Per-Link Results Queue */}
-                    {batchResults.length > 0 && (
+                          {bulkJustWatchInput && (
+                            <button
+                              type="button"
+                              disabled={isTmdbBatchRunning}
+                              onClick={() => {
+                                setBulkJustWatchInput('');
+                                setTmdbBatchResults([]);
+                              }}
+                              className="text-[#A7A9B4] hover:text-white underline cursor-pointer whitespace-nowrap"
+                            >
+                              Clear
+                            </button>
+                          )}
+                        </div>
+
+                        {/* Auto-Applied JustWatch Base URL Bar */}
+                        <div className="flex flex-wrap items-center gap-1.5 px-3 py-2 rounded-xl bg-[#08090D] border border-[#292C35] text-xs font-mono-tabular">
+                          <span className="text-[#747784] mr-1 font-sans">
+                            Auto-prefix:
+                          </span>
+                          <span className="text-[#A7A9B4]">
+                            https://www.justwatch.com/
+                          </span>
+                          <select
+                            aria-label="JustWatch region"
+                            value={justWatchRegion}
+                            disabled={isTmdbBatchRunning}
+                            onChange={(e) => setJustWatchRegion(e.target.value)}
+                            className="px-1.5 py-0.5 rounded-md bg-[#14161D] border border-[#292C35] text-white font-semibold focus:outline-none focus:border-[#E50000] cursor-pointer"
+                          >
+                            <option value="in">in</option>
+                            <option value="us">us</option>
+                            <option value="uk">uk</option>
+                            <option value="ca">ca</option>
+                            <option value="au">au</option>
+                          </select>
+                          <span className="text-[#A7A9B4]">/movie/</span>
+                          <span className="text-[#E50000] font-semibold">
+                            &lt;your-movie-slug&gt;
+                          </span>
+                        </div>
+
+                        <textarea
+                          rows={5}
+                          value={bulkJustWatchInput}
+                          disabled={isTmdbBatchRunning}
+                          onChange={(e) => {
+                            const el = e.target;
+                            const raw = el.value;
+                            const selStart = el.selectionStart ?? raw.length;
+                            const formatted = formatBulkJustWatchInput(raw, false);
+                            setBulkJustWatchInput(formatted);
+                            const delta = formatted.length - raw.length;
+                            if (delta !== 0) {
+                              const nextPos = Math.max(0, selStart + delta);
+                              window.requestAnimationFrame(() => {
+                                el.setSelectionRange(nextPos, nextPos);
+                              });
+                            }
+                          }}
+                          onPaste={(e) => {
+                            const pasted = e.clipboardData?.getData('text');
+                            if (!pasted) return;
+                            e.preventDefault();
+                            const el = e.currentTarget;
+                            const start = el.selectionStart ?? bulkJustWatchInput.length;
+                            const end = el.selectionEnd ?? bulkJustWatchInput.length;
+                            const formattedPasted = formatBulkJustWatchInput(pasted, true);
+                            const combined =
+                              bulkJustWatchInput.slice(0, start) +
+                              formattedPasted +
+                              bulkJustWatchInput.slice(end);
+                            const finalVal = formatBulkJustWatchInput(combined, true);
+                            setBulkJustWatchInput(finalVal);
+                            const nextPos = Math.min(
+                              finalVal.length,
+                              start + formattedPasted.length
+                            );
+                            window.requestAnimationFrame(() => {
+                              el.setSelectionRange(nextPos, nextPos);
+                            });
+                          }}
+                          placeholder={
+                            'Just type or paste movie names (space auto-adds -, commas separate movies):\npushpa-the-rule-part-2, dhurandhara-the-revenge\ninterstellar\ndune-part-two'
+                          }
+                          className="w-full p-3.5 rounded-xl bg-[#08090D] border border-[#292C35] text-xs sm:text-sm text-white placeholder:text-[#747784] focus:outline-none focus:border-[#E50000] font-mono-tabular leading-relaxed"
+                        />
+
+                        {parsedJustWatchLinks.length > 0 && (
+                          <p className="text-[11px] text-[#A7A9B4] font-mono-tabular truncate">
+                            First resolved URL:{' '}
+                            <span className="text-white">
+                              {parsedJustWatchLinks[0]}
+                            </span>
+                          </p>
+                        )}
+
+                        <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+                          <p className="text-[11px] text-[#747784] min-w-0">
+                            Spaces automatically convert to hyphens (-) inside movie names, never around commas. Full links still work too.
+                          </p>
+
+                          <div className="flex flex-wrap items-center gap-2.5 w-full sm:w-auto">
+                            {isTmdbBatchRunning ? (
+                              <button
+                                type="button"
+                                onClick={() => {
+                                  cancelTmdbBatchRef.current = true;
+                                }}
+                                className="min-h-[42px] w-full sm:w-auto justify-center px-4 py-2 rounded-xl bg-red-500/20 hover:bg-red-500/30 border border-red-500/40 text-red-200 text-xs font-bold flex items-center gap-2 cursor-pointer whitespace-nowrap shrink-0"
+                              >
+                                <X className="w-4 h-4 shrink-0" />
+                                <span className="font-mono-tabular">
+                                  Stop Batch ({tmdbBatchCompleted}/{tmdbBatchTotal})
+                                </span>
+                              </button>
+                            ) : (
+                              <>
+                                <button
+                                  type="button"
+                                  disabled={parsedJustWatchLinks.length === 0}
+                                  onClick={() =>
+                                    void handleRunJustWatchBulkBatch(false)
+                                  }
+                                  className="min-h-[42px] w-full sm:w-auto justify-center px-4 py-2 rounded-xl bg-[#08090D] hover:bg-[#252832] border border-[#292C35] text-xs font-semibold text-white flex items-center gap-2 cursor-pointer transition-colors whitespace-nowrap shrink-0 disabled:opacity-50"
+                                >
+                                  <Eye className="w-4 h-4 text-[#A7A9B4] shrink-0" />
+                                  <span className="font-mono-tabular">
+                                    Preview All ({parsedJustWatchLinks.length})
+                                  </span>
+                                </button>
+
+                                <button
+                                  type="button"
+                                  disabled={parsedJustWatchLinks.length === 0}
+                                  onClick={() =>
+                                    void handleRunJustWatchBulkBatch(true)
+                                  }
+                                  className="min-h-[42px] w-full sm:w-auto justify-center px-5 py-2 rounded-xl bg-[#E50000] hover:bg-[#CC0000] text-white text-xs sm:text-sm font-bold flex items-center gap-2 cursor-pointer transition-colors whitespace-nowrap shrink-0 disabled:opacity-50"
+                                >
+                                  <Upload className="w-4 h-4 shrink-0" />
+                                  <span className="font-mono-tabular">
+                                    Upload &amp; Publish All ({parsedJustWatchLinks.length})
+                                  </span>
+                                </button>
+                              </>
+                            )}
+                          </div>
+                        </div>
+                      </div>
+                    )}
+
+                    {/* Shared Bulk / By-Date / JustWatch Upload Progress & Results Grid */}
+                    {tmdbUploadMode !== 'single' && tmdbBatchResults.length > 0 && (
                       <div className="pt-3 border-t border-[#292C35] space-y-3">
                         <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
                           <div className="flex items-center gap-2">
-                            {isBatchRunning && (
-                              <Loader2 className="w-4 h-4 animate-spin text-[#FFC400]" />
+                            {isTmdbBatchRunning && (
+                              <Loader2 className="w-4 h-4 animate-spin text-[#E50000]" />
                             )}
-                            <span className="font-bold text-white">
-                              Batch Progress: {batchCompletedCount} / {batchTotalCount} processed
+                            <span className="font-semibold text-white font-mono-tabular">
+                              Progress: {tmdbBatchCompleted} / {tmdbBatchTotal} processed
                             </span>
                           </div>
 
-                          {extractedReadyCount > 0 && !isBatchRunning && (
+                          {tmdbBatchReadyCount > 0 && !isTmdbBatchRunning && (
                             <button
                               type="button"
-                              onClick={handlePublishAllExtractedBatch}
-                              className="min-h-[34px] px-4 py-1.5 rounded-xl bg-[#FFC400] hover:bg-[#FFD54A] text-[#08090D] text-xs font-bold flex items-center gap-1.5 cursor-pointer"
+                              onClick={() => void handlePublishAllExtractedTmdbBatch()}
+                              className="min-h-[36px] px-4 py-1.5 rounded-xl bg-[#E50000] hover:bg-[#CC0000] text-white text-xs font-bold flex items-center gap-1.5 cursor-pointer whitespace-nowrap shrink-0"
                             >
                               <Plus className="w-3.5 h-3.5" />
-                              <span>
-                                Publish All Extracted ({extractedReadyCount})
+                              <span className="font-mono-tabular">
+                                Publish All Ready ({tmdbBatchReadyCount})
                               </span>
                             </button>
                           )}
                         </div>
 
-                        {/* Progress Bar */}
                         <div className="w-full h-2 rounded-full bg-[#08090D] overflow-hidden border border-[#292C35]">
                           <div
-                            className="h-full bg-[#FFC400] transition-all duration-300"
+                            className="h-full bg-[#E50000] transition-all duration-300"
                             style={{
                               width: `${
-                                batchTotalCount > 0
+                                tmdbBatchTotal > 0
                                   ? Math.round(
-                                      (batchCompletedCount / batchTotalCount) *
-                                        100
+                                      (tmdbBatchCompleted / tmdbBatchTotal) * 100
                                     )
                                   : 0
                               }%`,
@@ -2423,164 +3846,109 @@ export const AdminStudioModal: React.FC<AdminStudioModalProps> = ({
                           />
                         </div>
 
-                         {/* Scrollable Batch Items Grid */}
                         <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-2.5 max-h-[260px] overflow-y-auto pr-1">
-                          {batchResults.slice(0, visibleBatchCount).map((entry) => {
-                            const draft = entry.draftItem;
-                            const thumbUrl = draft?.posterUrl
-                              ? draft.posterUrl
-                                  .replace('/s718/', '/s166/')
-                                  .replace(/\.(jpg|jpeg|png)$/i, '.webp')
-                              : '';
-                            return (
-                              <div
-                                key={`${entry.index}-${entry.rawInput}`}
-                                style={{ contentVisibility: 'auto', containIntrinsicSize: '260px 64px' }}
-                                className="rounded-xl bg-[#08090D] border border-[#292C35] p-2.5 flex items-center justify-between gap-2.5"
-                              >
-                                <div className="flex items-center gap-2.5 min-w-0">
-                                  {thumbUrl ? (
-                                    <img
-                                      src={thumbUrl}
-                                      alt={draft?.title || ''}
-                                      loading="lazy"
-                                      decoding="async"
-                                      referrerPolicy="no-referrer"
-                                      className="w-10 h-14 rounded-lg object-cover border border-[#292C35] shrink-0 bg-black"
-                                    />
-                                  ) : (
-                                    <div className="w-10 h-14 rounded-lg bg-[#14161D] border border-[#292C35] flex items-center justify-center text-[10px] font-mono-tabular text-[#747784] shrink-0">
-                                      #{entry.index + 1}
+                          {tmdbBatchResults
+                            .slice(0, visibleTmdbBatchCount)
+                            .map((entry) => {
+                              const draft = entry.draftItem;
+                              const thumbUrl = draft?.posterUrl
+                                ? draft.posterUrl.includes('images.justwatch.com')
+                                  ? draft.posterUrl
+                                      .replace('/s718/', '/s166/')
+                                      .replace(/\.(jpg|jpeg|png)$/i, '.webp')
+                                  : draft.posterUrl
+                                : '';
+                              return (
+                                <div
+                                  key={`tmdb-${entry.index}-${entry.rawInput}`}
+                                  className="rounded-xl bg-[#08090D] border border-[#292C35] p-2.5 flex items-center justify-between gap-2.5"
+                                >
+                                  <div className="flex items-center gap-2.5 min-w-0">
+                                    {thumbUrl ? (
+                                      <img
+                                        src={thumbUrl}
+                                        alt={draft?.title || entry.rawInput}
+                                        loading="lazy"
+                                        decoding="async"
+                                        referrerPolicy="no-referrer"
+                                        className="w-10 h-14 rounded-lg object-cover border border-[#292C35] shrink-0 bg-black"
+                                      />
+                                    ) : (
+                                      <div className="w-10 h-14 rounded-lg bg-[#14161D] border border-[#292C35] flex items-center justify-center text-[10px] font-mono-tabular text-[#747784] shrink-0">
+                                        #{entry.index + 1}
+                                      </div>
+                                    )}
+
+                                    <div className="min-w-0">
+                                      <p className="text-xs font-bold text-white truncate">
+                                        {draft
+                                          ? `${draft.title} (${draft.releaseYear})`
+                                          : entry.rawInput}
+                                      </p>
+                                      <p className="text-[11px] text-[#A7A9B4] truncate font-mono-tabular">
+                                        {entry.status === 'published' && (
+                                          <span className="text-emerald-400 font-semibold">
+                                            Published · {entry.rawInput}
+                                          </span>
+                                        )}
+                                        {entry.status === 'extracted' && (
+                                          <span className="text-[#FFC400] font-semibold">
+                                            Ready · {entry.rawInput}
+                                          </span>
+                                        )}
+                                        {entry.status === 'extracting' && (
+                                          <span className="text-zinc-300">
+                                            Fetching {entry.rawInput}...
+                                          </span>
+                                        )}
+                                        {entry.status === 'pending' && (
+                                          <span>Queued · {entry.rawInput}</span>
+                                        )}
+                                        {entry.status === 'error' && (
+                                          <span className="text-red-400">
+                                            {entry.errorText || 'Not found'}
+                                          </span>
+                                        )}
+                                      </p>
                                     </div>
-                                  )}
-
-                                  <div className="min-w-0">
-                                    <p className="text-xs font-bold text-white truncate">
-                                      {draft
-                                        ? `${draft.title} (${draft.releaseYear})`
-                                        : entry.rawInput}
-                                    </p>
-                                    <p className="text-[11px] text-[#A7A9B4] truncate font-mono-tabular">
-                                      {entry.status === 'published' && (
-                                        <span className="text-emerald-400 font-bold">
-                                          Published to App ✓
-                                        </span>
-                                      )}
-                                      {entry.status === 'extracted' && (
-                                        <span className="text-[#FFC400] font-bold">
-                                          Extracted · Ready to Preview/Publish
-                                        </span>
-                                      )}
-                                      {entry.status === 'extracting' && (
-                                        <span className="text-[#FFD54A]">
-                                          Extracting metadata &amp; stream...
-                                        </span>
-                                      )}
-                                      {entry.status === 'pending' && (
-                                        <span>Queued</span>
-                                      )}
-                                      {entry.status === 'error' && (
-                                        <span className="text-red-400">
-                                          {entry.errorText || 'Failed'}
-                                        </span>
-                                      )}
-                                    </p>
                                   </div>
-                                </div>
 
-                                {draft && (
-                                  <div className="flex items-center gap-1 shrink-0">
+                                  {draft && entry.extractedData && (
                                     <button
                                       type="button"
                                       onClick={() => {
-                                        if (entry.extractedData) {
-                                          applyExtractedDataToForm(
-                                            entry.extractedData
-                                          );
-                                          setShowLivePreview(true);
-                                        }
+                                        applyExtractedDataToForm(
+                                          entry.extractedData
+                                        );
+                                        setShowLivePreview(true);
                                       }}
-                                      className="px-2 py-1 rounded-lg bg-[#252832] hover:bg-[#FFC400] text-white hover:text-[#08090D] text-[10px] font-bold cursor-pointer transition-colors"
-                                      title="Preview this item"
+                                      className="px-2.5 py-1 rounded-lg bg-[#252832] hover:bg-[#E50000] text-white text-[10px] font-semibold cursor-pointer transition-colors whitespace-nowrap shrink-0"
                                     >
                                       Preview
                                     </button>
-                                  </div>
-                                )}
-                              </div>
-                            );
-                          })}
+                                  )}
+                                </div>
+                              );
+                            })}
                         </div>
-                        {batchResults.length > visibleBatchCount && (
+
+                        {tmdbBatchResults.length > visibleTmdbBatchCount && (
                           <div className="flex justify-center pt-1">
                             <button
                               type="button"
                               onClick={() =>
-                                setVisibleBatchCount((prev) =>
-                                  Math.min(batchResults.length, prev + 100)
+                                setVisibleTmdbBatchCount((prev) =>
+                                  Math.min(tmdbBatchResults.length, prev + 100)
                                 )
                               }
-                              className="px-4 py-1.5 rounded-xl bg-[#08090D] hover:bg-[#252832] border border-[#292C35] text-xs font-bold text-[#FFC400] cursor-pointer transition-colors"
+                              className="px-4 py-1.5 rounded-xl bg-[#08090D] hover:bg-[#252832] border border-[#292C35] text-xs font-semibold text-white cursor-pointer transition-colors"
                             >
-                              Show More Queue Items ({batchResults.length - visibleBatchCount} remaining)
+                              Show More ({tmdbBatchResults.length - visibleTmdbBatchCount} remaining)
                             </button>
                           </div>
                         )}
                       </div>
                     )}
-                  </div>
-
-                  {/* STEP 1B: Paste Single JustWatch URL to Load Into Editor */}
-                  <div className="rounded-2xl bg-[#14161D] border border-[#292C35] p-4 sm:p-5 space-y-3">
-                    <div className="flex flex-wrap items-center justify-between gap-2">
-                      <div className="flex items-center gap-2">
-                        <Wand2 className="w-4 h-4 text-[#FFC400]" />
-                        <h3 className="text-sm sm:text-base font-bold text-white font-display">
-                          Or Paste a Single JustWatch URL to Edit Before Publishing
-                        </h3>
-                      </div>
-                      <span className="text-[11px] text-[#A7A9B4] font-mono-tabular">
-                        Title · Year · Cast &amp; Director Photos · Verified Episodes
-                      </span>
-                    </div>
-
-                    <div className="flex flex-col sm:flex-row gap-2.5">
-                      <input
-                        type="text"
-                        value={justWatchUrl}
-                        onChange={(e) => setJustWatchUrl(e.target.value)}
-                        onPaste={(e) => {
-                          const pasted = e.clipboardData?.getData('text') || '';
-                          const bulk = parseBulkJustWatchLinks(pasted);
-                          if (bulk.length > 1) {
-                            e.preventDefault();
-                            setMultiLinksInput(bulk.join(',\n'));
-                            setJustWatchUrl('');
-                            void handleRunMultiLinkBatch(true, bulk);
-                          }
-                        }}
-                        placeholder="https://www.justwatch.com/in/movie/interstellar (or paste multiple links)"
-                        className="flex-1 min-h-[44px] px-4 rounded-xl bg-[#08090D] border border-[#292C35] text-xs sm:text-sm text-white placeholder:text-[#747784] focus:outline-none focus:border-[#FFC400] font-mono-tabular"
-                      />
-                      <button
-                        type="button"
-                        disabled={isExtractingJw}
-                        onClick={() => handleExtractFromJustWatch()}
-                        className="min-h-[44px] px-5 py-2.5 rounded-xl bg-[#FFC400] text-[#08090D] font-bold text-xs sm:text-sm hover:bg-[#FFD54A] transition-colors flex items-center justify-center gap-2 shrink-0 cursor-pointer disabled:opacity-60"
-                      >
-                        {isExtractingJw ? (
-                          <>
-                            <Loader2 className="w-4 h-4 animate-spin" />
-                            <span>Extracting...</span>
-                          </>
-                        ) : (
-                          <>
-                            <Sparkles className="w-4 h-4" />
-                            <span>Auto-Extract from URL</span>
-                          </>
-                        )}
-                      </button>
-                    </div>
                   </div>
 
                   {/* =========================================================
@@ -2699,7 +4067,8 @@ export const AdminStudioModal: React.FC<AdminStudioModalProps> = ({
                     </motion.div>
                   )}
 
-                  {/* STEP 2: Vidly.pro Stream + Movie/Show Form */}
+                  {/* Review & Edit Movie Form — Only visible when reviewing a TMDB-fetched movie or editing an existing movie */}
+                  {(editingId || title.trim()) && (
                   <form
                     ref={formRef}
                     onSubmit={handleSaveToFirestore}
@@ -2707,11 +4076,11 @@ export const AdminStudioModal: React.FC<AdminStudioModalProps> = ({
                   >
                     <div className="flex flex-wrap items-center justify-between gap-2 border-b border-[#292C35] pb-3">
                       <h3 className="text-sm sm:text-base font-bold text-white font-display flex items-center gap-2">
-                        <Plus className="w-4 h-4 text-[#FFC400]" />
+                        <Edit3 className="w-4 h-4 text-[#E50000]" />
                         <span>
                           {editingId
                             ? `Editing: ${title || editingId}`
-                            : 'Step 2: Review Details, Preview & Publish'}
+                            : `Review TMDB Movie: ${title}`}
                         </span>
                       </h3>
                       <div className="flex items-center gap-3">
@@ -2721,9 +4090,9 @@ export const AdminStudioModal: React.FC<AdminStudioModalProps> = ({
                             onClick={() => {
                               setShowLivePreview((prev) => !prev);
                             }}
-                            className="px-3 py-1.5 rounded-lg bg-[#08090D] hover:bg-[#252832] border border-[#FFC400]/50 text-xs font-bold text-[#FFC400] flex items-center gap-1.5 cursor-pointer"
+                            className="px-3 py-1.5 rounded-lg bg-[#08090D] hover:bg-[#252832] border border-[#292C35] text-xs font-semibold text-white flex items-center gap-1.5 cursor-pointer whitespace-nowrap"
                           >
-                            <Eye className="w-3.5 h-3.5" />
+                            <Eye className="w-3.5 h-3.5 text-[#E50000]" />
                             <span>
                               {showLivePreview
                                 ? 'Hide Live Preview'
@@ -2731,15 +4100,13 @@ export const AdminStudioModal: React.FC<AdminStudioModalProps> = ({
                             </span>
                           </button>
                         )}
-                        {editingId && (
-                          <button
-                            type="button"
-                            onClick={resetForm}
-                            className="text-xs text-[#A7A9B4] hover:text-white underline cursor-pointer"
-                          >
-                            Cancel Edit &amp; Create New
-                          </button>
-                        )}
+                        <button
+                          type="button"
+                          onClick={resetForm}
+                          className="text-xs text-[#A7A9B4] hover:text-white underline cursor-pointer whitespace-nowrap"
+                        >
+                          Close Editor
+                        </button>
                       </div>
                     </div>
 
@@ -2757,21 +4124,36 @@ export const AdminStudioModal: React.FC<AdminStudioModalProps> = ({
 
                       <div className="sm:col-span-3">
                         <label className="block text-xs text-[#A7A9B4] mb-1">
-                          Catalog Code (Auto-extracted)
+                          TMDB Movie ID
                         </label>
-                        <input
-                          type="number"
-                          min={1}
-                          value={tmdbIdInput}
-                          onChange={(e) => setTmdbIdInput(e.target.value)}
-                          placeholder="Auto-filled"
-                          className="w-full min-h-[42px] px-3 rounded-xl bg-[#14161D] border border-[#292C35] text-xs text-white font-mono-tabular"
-                        />
+                        <div className="flex items-center gap-1.5">
+                          <input
+                            type="number"
+                            min={1}
+                            value={tmdbIdInput}
+                            onChange={(e) => setTmdbIdInput(e.target.value)}
+                            placeholder="e.g. 157336"
+                            className="w-full min-h-[42px] px-3 rounded-xl bg-[#14161D] border border-[#292C35] text-xs text-white font-mono-tabular"
+                          />
+                          <button
+                            type="button"
+                            disabled={
+                              isExtractingSingleTmdb || !tmdbIdInput.trim()
+                            }
+                            onClick={() =>
+                              void handleSingleTmdbUpload(false, tmdbIdInput)
+                            }
+                            className="min-h-[42px] px-2.5 rounded-xl bg-[#252832] hover:bg-[#E50000] text-white text-[11px] font-semibold transition-colors whitespace-nowrap shrink-0 cursor-pointer disabled:opacity-40"
+                            title="Auto-fill movie details from TMDB ID"
+                          >
+                            Fetch
+                          </button>
+                        </div>
                       </div>
 
                       <div className="sm:col-span-6">
                         <label className="block text-xs text-[#A7A9B4] mb-1">
-                          Stream Endpoint (Auto-configured)
+                          Catalog Stream Reference
                         </label>
                         <input
                           type="text"
@@ -2781,7 +4163,7 @@ export const AdminStudioModal: React.FC<AdminStudioModalProps> = ({
                             handleCineSrcInputChange(e.target.value)
                           }
                           placeholder="Auto-configured on select/extract"
-                          className="w-full min-h-[42px] px-3 rounded-xl bg-[#14161D] border border-[#FFC400]/40 text-xs text-[#FFC400] font-mono-tabular"
+                          className="w-full min-h-[42px] px-3 rounded-xl bg-[#14161D] border border-[#292C35] text-xs text-[#A7A9B4] font-mono-tabular"
                         />
                       </div>
                     </div>
@@ -2844,7 +4226,7 @@ export const AdminStudioModal: React.FC<AdminStudioModalProps> = ({
 
                       <div className="sm:col-span-2 lg:col-span-3">
                         <label className="block text-xs text-[#A7A9B4] mb-1">
-                          Cast Names (Comma-separated, auto-extracted from JustWatch)
+                          Cast Names (Comma-separated, auto-filled from TMDB)
                         </label>
                         <input
                           type="text"
@@ -2910,25 +4292,25 @@ export const AdminStudioModal: React.FC<AdminStudioModalProps> = ({
                         rows={2}
                         value={synopsis}
                         onChange={(e) => setSynopsis(e.target.value)}
-                        placeholder="Plot overview (auto-filled when you select or extract from JustWatch)..."
+                        placeholder="Plot overview (auto-filled from TMDB)..."
                         className="w-full p-3 rounded-xl bg-[#08090D] border border-[#292C35] text-xs text-white focus:outline-none focus:border-[#FFC400]"
                       />
                     </div>
 
-                    {/* JustWatch Extracted Banner/Backdrop & Poster URLs + Live Visual Preview */}
+                    {/* TMDB Banner/Backdrop & Poster URLs + Live Visual Preview */}
                     <div className="grid grid-cols-1 md:grid-cols-2 gap-4 p-3.5 rounded-xl bg-[#08090D] border border-[#292C35]">
                       <div className="space-y-2">
                         <label className="block text-xs font-semibold text-[#A7A9B4] flex items-center gap-1.5">
                           <ImageIcon className="w-3.5 h-3.5 text-[#FFC400]" />
                           <span>
-                            Banner / Backdrop Image URL (Auto-filled from JustWatch)
+                            Banner / Backdrop Image URL (Auto-filled from TMDB)
                           </span>
                         </label>
                         <input
                           type="text"
                           value={backdropUrl}
                           onChange={(e) => setBackdropUrl(e.target.value)}
-                          placeholder="https://images.justwatch.com/backdrop/..."
+                          placeholder="https://image.tmdb.org/t/p/original/..."
                           className="w-full min-h-[38px] px-3 rounded-xl bg-[#14161D] border border-[#292C35] text-xs text-white font-mono-tabular focus:outline-none focus:border-[#FFC400]"
                         />
                         {backdropUrl && (
@@ -2944,7 +4326,7 @@ export const AdminStudioModal: React.FC<AdminStudioModalProps> = ({
                         {extraBackdrops.length > 1 && (
                           <div className="space-y-1 pt-1">
                             <span className="text-[10px] text-[#747784]">
-                              Click another JustWatch backdrop to switch:
+                              Click another backdrop to switch:
                             </span>
                             <div className="flex gap-2 overflow-x-auto pb-1">
                               {extraBackdrops.map((bUrl, idx) => (
@@ -2975,14 +4357,14 @@ export const AdminStudioModal: React.FC<AdminStudioModalProps> = ({
                         <label className="block text-xs font-semibold text-[#A7A9B4] flex items-center gap-1.5">
                           <ImageIcon className="w-3.5 h-3.5 text-[#FFC400]" />
                           <span>
-                            Poster Image URL (Auto-filled from JustWatch)
+                            Poster Image URL (Auto-filled from TMDB)
                           </span>
                         </label>
                         <input
                           type="text"
                           value={posterUrl}
                           onChange={(e) => setPosterUrl(e.target.value)}
-                          placeholder="https://images.justwatch.com/poster/..."
+                          placeholder="https://image.tmdb.org/t/p/w780/..."
                           className="w-full min-h-[38px] px-3 rounded-xl bg-[#14161D] border border-[#292C35] text-xs text-white font-mono-tabular focus:outline-none focus:border-[#FFC400]"
                         />
                         {posterUrl && (
@@ -3002,7 +4384,7 @@ export const AdminStudioModal: React.FC<AdminStudioModalProps> = ({
                     <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4">
                       <div className="space-y-1.5">
                         <span className="block text-xs text-[#A7A9B4]">
-                          Genres (Auto-selected from JustWatch, up to 6):
+                          Genres (Auto-selected from TMDB, up to 6):
                         </span>
                         <div className="flex flex-wrap gap-1.5">
                           {ALL_GENRES.map((g) => {
@@ -3101,6 +4483,7 @@ export const AdminStudioModal: React.FC<AdminStudioModalProps> = ({
                       </button>
                     </div>
                   </form>
+                  )}
 
                   {/* Published Firestore Catalog List (Paginated & Filterable for Zero Lag) */}
                   <div className="space-y-3 min-w-0">
@@ -3170,7 +4553,7 @@ export const AdminStudioModal: React.FC<AdminStudioModalProps> = ({
                     {filteredAdminCatalog.length === 0 ? (
                       <div className="rounded-2xl bg-[#14161D] border border-[#292C35] p-6 text-center text-xs text-[#747784]">
                         {catalog.length === 0
-                          ? 'Your catalog is currently empty. Paste up to 500 JustWatch movie links above to extract and publish!'
+                          ? 'Your catalog is currently empty. Enter a TMDB Movie ID or paste bulk IDs above to upload!'
                           : 'No published movies match your filter.'}
                       </div>
                     ) : (

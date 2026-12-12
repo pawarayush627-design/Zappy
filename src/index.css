@@ -270,6 +270,23 @@ textarea:focus-visible {
   padding-bottom: env(safe-area-inset-bottom, 0px);
 }
 
+/* Native Video Player Subtitle Sizing */
+.zappy-sub-sm video::cue {
+  font-size: 0.85rem;
+  background-color: rgba(6, 7, 10, 0.78);
+  color: #ffffff;
+}
+.zappy-sub-md video::cue {
+  font-size: 1.05rem;
+  background-color: rgba(6, 7, 10, 0.78);
+  color: #ffffff;
+}
+.zappy-sub-lg video::cue {
+  font-size: 1.35rem;
+  background-color: rgba(6, 7, 10, 0.82);
+  color: #ffffff;
+}
+
 /* Respect Reduced Motion Preferences */
 @media (prefers-reduced-motion: reduce) {
   *,

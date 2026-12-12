@@ -58,7 +58,11 @@ export async function safeApiFetchJson<T = any>(
     }
 
     // If on Netlify and calling /api/* returned HTML, retry against /.netlify/functions/*
-    if (path.startsWith('/api/auth/') || path.startsWith('/api/justwatch/')) {
+    if (
+      path.startsWith('/api/auth/') ||
+      path.startsWith('/api/justwatch/') ||
+      path.startsWith('/api/tmdb/')
+    ) {
       const fnMap: Record<string, string> = {
         '/api/auth/send-otp': '/.netlify/functions/send-otp',
         '/api/auth/verify-otp': '/.netlify/functions/verify-otp',
@@ -69,6 +73,8 @@ export async function safeApiFetchJson<T = any>(
         '/api/auth/consume-registration-token':
           '/.netlify/functions/validate-registration-token',
         '/api/justwatch/extract': '/.netlify/functions/justwatch-extract',
+        '/api/tmdb/extract': '/.netlify/functions/tmdb-extract',
+        '/api/tmdb/discover-by-date': '/.netlify/functions/tmdb-discover-by-date',
       };
       const fnTarget = fnMap[path.split('?')[0]];
       if (fnTarget) {
