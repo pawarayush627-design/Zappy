@@ -28,6 +28,8 @@ import {
   Hash,
   Calendar,
   Link2,
+  Smartphone,
+  Download,
 } from 'lucide-react';
 import { User } from 'firebase/auth';
 import {
@@ -79,6 +81,12 @@ import {
   OFFICIAL_CONTACT_EMAIL,
   normalizeLegalPagesConfig,
 } from './InfoModal';
+import {
+  AndroidApkConfig,
+  DEFAULT_ANDROID_APK_CONFIG,
+  normalizeAndroidApkConfig,
+  normalizeDirectApkDownloadUrl,
+} from '../types/androidApk';
 import { safeApiFetchJson } from '../utils/apiClient';
 
 const LOGO_ASSET_URL =
@@ -152,9 +160,11 @@ interface AdminStudioModalProps {
   prefillMedia?: MediaItem | null;
   catalog: MediaItem[];
   supportMessages?: SupportMessageItem[];
-  initialTab?: 'catalog' | 'support' | 'legal';
+  initialTab?: 'catalog' | 'support' | 'legal' | 'apk';
   legalPages?: LegalPagesConfig;
   onSaveLegalPages?: (nextLegal: LegalPagesConfig) => Promise<void> | void;
+  androidApk?: AndroidApkConfig;
+  onSaveAndroidApk?: (nextApk: AndroidApkConfig) => Promise<void> | void;
   heroBatchInfo?: {
     activeBatchNumber: number;
     totalBatches: number;
@@ -794,6 +804,8 @@ export const AdminStudioModal: React.FC<AdminStudioModalProps> = ({
   initialTab = 'catalog',
   legalPages = DEFAULT_LEGAL_PAGES,
   onSaveLegalPages,
+  androidApk = DEFAULT_ANDROID_APK_CONFIG,
+  onSaveAndroidApk,
   heroBatchInfo,
   onAdvanceHeroBatch,
   onResetHeroCycleNow,
@@ -806,7 +818,7 @@ export const AdminStudioModal: React.FC<AdminStudioModalProps> = ({
   const isAdmin = isUserAdmin(currentUser?.email, currentUser?.emailVerified);
 
   const [activeAdminTab, setActiveAdminTab] = useState<
-    'catalog' | 'support' | 'legal'
+    'catalog' | 'support' | 'legal' | 'apk'
   >(initialTab);
 
   // Admin Email Sign In State
@@ -835,6 +847,151 @@ export const AdminStudioModal: React.FC<AdminStudioModalProps> = ({
       setLegalDraft(normalizeLegalPagesConfig(legalPages));
     }
   }, [legalPages]);
+
+  // Android APK Manager State
+  const [apkDraft, setApkDraft] = useState<AndroidApkConfig>(() =>
+    normalizeAndroidApkConfig(androidApk)
+  );
+  const [isSavingApk, setIsSavingApk] = useState<boolean>(false);
+  const [isUploadingApkFile, setIsUploadingApkFile] = useState<boolean>(false);
+  const apkFileInputRef = useRef<HTMLInputElement | null>(null);
+
+  useEffect(() => {
+    if (androidApk) {
+      setApkDraft(normalizeAndroidApkConfig(androidApk));
+    }
+  }, [androidApk]);
+
+  const handleUploadApkFile = async (
+    e: React.ChangeEvent<HTMLInputElement>
+  ) => {
+    const file = e.target.files?.[0];
+    e.target.value = '';
+    if (!file) return;
+
+    if (!currentUser || !isAdmin) {
+      setErrorMessage(`Only ${ADMIN_EMAIL} can upload Android APK builds.`);
+      return;
+    }
+    if (!file.name.toLowerCase().endsWith('.apk')) {
+      setErrorMessage('Please select a valid .apk file.');
+      return;
+    }
+    if (file.size > 150 * 1024 * 1024) {
+      setErrorMessage(
+        'APK exceeds the 150 MB direct upload limit. Host it on GitHub Releases or Google Drive and paste the link below.'
+      );
+      return;
+    }
+
+    setIsUploadingApkFile(true);
+    setErrorMessage(null);
+    setStatusMessage(null);
+    try {
+      const idToken = await currentUser.getIdToken();
+      const response = await fetch('/api/admin/upload-apk', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/vnd.android.package-archive',
+          Authorization: `Bearer ${idToken}`,
+          'x-apk-filename': file.name,
+        },
+        body: file,
+      });
+
+      const contentType = response.headers.get('content-type') || '';
+      const data = contentType.includes('application/json')
+        ? await response.json()
+        : null;
+
+      if (!response.ok || !data?.apkUrl) {
+        throw new Error(
+          data?.error ||
+            'Direct file upload is unavailable on static hosting. Paste a GitHub Releases, Google Drive, or direct .apk download URL instead.'
+        );
+      }
+
+      setApkDraft((prev) => ({
+        ...prev,
+        enabled: true,
+        apkUrl: data.apkUrl,
+        fileName: data.fileName || file.name,
+        fileSizeMb:
+          data.fileSizeMb || `${(file.size / (1024 * 1024)).toFixed(1)} MB`,
+      }));
+      setStatusMessage(
+        `Uploaded ${file.name} (${data.fileSizeMb}). Click "Save & Publish APK" to make it live for visitors!`
+      );
+    } catch (err) {
+      setErrorMessage(
+        err instanceof Error ? err.message : 'Failed to upload APK file.'
+      );
+    } finally {
+      setIsUploadingApkFile(false);
+    }
+  };
+
+  const handleSaveAndroidApk = async (e?: React.FormEvent) => {
+    if (e) e.preventDefault();
+    if (!currentUser || !isAdmin) {
+      setErrorMessage(`Only ${ADMIN_EMAIL} can update Android APK settings.`);
+      return;
+    }
+
+    const rawUrl = apkDraft.apkUrl.trim();
+    const normalizedUrl = normalizeDirectApkDownloadUrl(rawUrl);
+    if (rawUrl && !normalizedUrl) {
+      setErrorMessage(
+        'Please enter a valid https://, http://, or uploaded /downloads/ APK URL.'
+      );
+      return;
+    }
+    if (apkDraft.enabled && !normalizedUrl) {
+      setErrorMessage(
+        'Please upload an .apk file or paste a valid APK download link before enabling downloads.'
+      );
+      return;
+    }
+
+    setIsSavingApk(true);
+    setErrorMessage(null);
+    setStatusMessage(null);
+    try {
+      const cleaned = normalizeAndroidApkConfig({
+        ...apkDraft,
+        apkUrl: normalizedUrl,
+        updatedAtMs: Date.now(),
+      });
+      setApkDraft(cleaned);
+
+      if (onSaveAndroidApk) {
+        await onSaveAndroidApk(cleaned);
+      } else {
+        await setDoc(
+          doc(db, 'ui_config', 'android_apk'),
+          {
+            ...cleaned,
+            updatedAt: serverTimestamp(),
+          },
+          { merge: true }
+        );
+      }
+      setStatusMessage(
+        cleaned.enabled
+          ? `Android APK v${cleaned.version} is now live on ZappyFun!`
+          : 'Android APK settings saved (currently hidden from visitors).'
+      );
+    } catch (err) {
+      handleFirestoreError(err, OperationType.WRITE, 'ui_config/android_apk');
+      setErrorMessage(
+        `Failed to save Android APK settings: ${
+          err instanceof Error ? err.message : String(err)
+        }`
+      );
+    } finally {
+      setIsSavingApk(false);
+    }
+  };
 
   const handleSaveLegalToFirestore = async (e?: React.FormEvent) => {
     if (e) e.preventDefault();
@@ -2579,6 +2736,28 @@ export const AdminStudioModal: React.FC<AdminStudioModalProps> = ({
                       <FileText className="w-3.5 h-3.5 shrink-0" />
                       <span>Legal &amp; Policies</span>
                     </button>
+
+                    <button
+                      type="button"
+                      onClick={() => setActiveAdminTab('apk')}
+                      className={`min-h-[36px] px-3 py-1.5 rounded-xl text-xs font-bold transition-colors cursor-pointer flex items-center gap-1.5 ${
+                        activeAdminTab === 'apk'
+                          ? 'bg-[#FFC400] text-[#08090D] shadow-sm'
+                          : 'bg-[#08090D] border border-[#292C35] text-[#A7A9B4] hover:text-white'
+                      }`}
+                    >
+                      <Smartphone className="w-3.5 h-3.5 shrink-0" />
+                      <span>Android APK</span>
+                      {apkDraft.enabled && apkDraft.apkUrl && (
+                        <span
+                          className={`w-1.5 h-1.5 rounded-full ${
+                            activeAdminTab === 'apk'
+                              ? 'bg-[#08090D]'
+                              : 'bg-emerald-400'
+                          }`}
+                        />
+                      )}
+                    </button>
                   </div>
 
                   <div className="flex flex-wrap items-center gap-2 text-[11px] text-[#A7A9B4] font-mono-tabular">
@@ -2921,6 +3100,279 @@ export const AdminStudioModal: React.FC<AdminStudioModalProps> = ({
                             e.target.value
                           )
                         }
+                        className="w-full p-3.5 rounded-xl bg-[#08090D] border border-[#292C35] text-xs sm:text-sm text-white leading-relaxed focus:outline-none focus:border-[#FFC400]"
+                      />
+                    </div>
+                  </div>
+                </form>
+              ) : activeAdminTab === 'apk' ? (
+                /* =========================================================
+                    ANDROID APK MANAGER TAB
+                ========================================================= */
+                <form onSubmit={handleSaveAndroidApk} className="space-y-5">
+                  <div className="flex flex-wrap items-center justify-between gap-3 border-b border-[#292C35] pb-4">
+                    <div>
+                      <h3 className="text-base sm:text-lg font-bold text-white font-display flex items-center gap-2">
+                        <Smartphone className="w-5 h-5 text-[#FFC400]" />
+                        <span>Android App &amp; APK Manager</span>
+                      </h3>
+                      <p className="text-xs text-[#A7A9B4] mt-1">
+                        Upload your ZappyFun Android `.apk` build or paste a direct download link to publish it for users.
+                      </p>
+                    </div>
+                    <button
+                      type="submit"
+                      disabled={isSavingApk || isUploadingApkFile}
+                      className="min-h-[38px] px-4 py-2 rounded-xl bg-[#FFC400] hover:bg-[#FFD54A] text-[#08090D] text-xs font-bold flex items-center gap-1.5 cursor-pointer shadow-lg shadow-[#FFC400]/20 disabled:opacity-60"
+                    >
+                      {isSavingApk ? (
+                        <>
+                          <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                          <span>Saving...</span>
+                        </>
+                      ) : (
+                        <>
+                          <Save className="w-3.5 h-3.5" />
+                          <span>Save &amp; Publish APK</span>
+                        </>
+                      )}
+                    </button>
+                  </div>
+
+                  {/* Enable / Disable Download Visibility Toggle */}
+                  <div className="rounded-2xl bg-[#14161D] border border-[#292C35] p-4 flex flex-wrap items-center justify-between gap-3">
+                    <div className="space-y-0.5 min-w-0">
+                      <p className="text-sm font-bold text-white">
+                        Show &ldquo;Download Android App&rdquo; on ZappyFun
+                      </p>
+                      <p className="text-xs text-[#A7A9B4]">
+                        Displays the Android APK download button in the sidebar, mobile header, and footer.
+                      </p>
+                    </div>
+                    <button
+                      type="button"
+                      onClick={() =>
+                        setApkDraft((prev) => ({
+                          ...prev,
+                          enabled: !prev.enabled,
+                        }))
+                      }
+                      className={`min-h-[36px] px-4 py-1.5 rounded-xl text-xs font-bold cursor-pointer border transition-colors ${
+                        apkDraft.enabled
+                          ? 'bg-emerald-500/20 border-emerald-500/50 text-emerald-300'
+                          : 'bg-[#08090D] border-[#292C35] text-[#A7A9B4] hover:text-white'
+                      }`}
+                    >
+                      {apkDraft.enabled ? 'Enabled (Live)' : 'Hidden (Off)'}
+                    </button>
+                  </div>
+
+                  {/* Upload APK File OR Paste Direct Link */}
+                  <div className="rounded-2xl bg-[#14161D] border border-[#292C35] p-4 sm:p-5 space-y-4">
+                    <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 pb-3 border-b border-[#292C35]">
+                      <div>
+                        <p className="text-xs font-bold text-white uppercase tracking-wide">
+                          1. Upload `.apk` Build File
+                        </p>
+                        <p className="text-[11px] text-[#A7A9B4] mt-0.5">
+                          Upload an `.apk` directly (up to 150 MB) or paste a GitHub Releases / Google Drive / Dropbox link below.
+                        </p>
+                      </div>
+                      <div>
+                        <input
+                          ref={apkFileInputRef}
+                          type="file"
+                          accept=".apk,application/vnd.android.package-archive"
+                          onChange={handleUploadApkFile}
+                          className="hidden"
+                        />
+                        <button
+                          type="button"
+                          disabled={isUploadingApkFile}
+                          onClick={() => apkFileInputRef.current?.click()}
+                          className="min-h-[38px] px-4 py-2 rounded-xl bg-[#08090D] hover:bg-[#252832] border border-[#FFC400]/50 text-[#FFC400] text-xs font-bold flex items-center gap-2 cursor-pointer transition-colors disabled:opacity-60 whitespace-nowrap"
+                        >
+                          {isUploadingApkFile ? (
+                            <>
+                              <Loader2 className="w-4 h-4 animate-spin" />
+                              <span>Uploading APK...</span>
+                            </>
+                          ) : (
+                            <>
+                              <Upload className="w-4 h-4" />
+                              <span>Choose `.apk` File</span>
+                            </>
+                          )}
+                        </button>
+                      </div>
+                    </div>
+
+                    <div className="space-y-1.5">
+                      <label className="block text-xs font-semibold text-[#A7A9B4]">
+                        2. Direct APK Download URL (GitHub Releases, Google Drive, Firebase Storage, or Uploaded Path)
+                      </label>
+                      <div className="flex flex-col sm:flex-row gap-2">
+                        <input
+                          type="text"
+                          value={apkDraft.apkUrl}
+                          onChange={(e) =>
+                            setApkDraft((prev) => ({
+                              ...prev,
+                              apkUrl: e.target.value,
+                            }))
+                          }
+                          placeholder="https://github.com/your-repo/releases/download/v1.0.0/ZappyFun.apk"
+                          className="flex-1 px-3.5 py-2.5 rounded-xl bg-[#08090D] border border-[#292C35] text-xs sm:text-sm text-white placeholder:text-[#747784] focus:outline-none focus:border-[#FFC400] font-mono-tabular"
+                        />
+                        {apkDraft.apkUrl.trim() && (
+                          <a
+                            href={
+                              normalizeDirectApkDownloadUrl(apkDraft.apkUrl) ||
+                              apkDraft.apkUrl
+                            }
+                            download={apkDraft.fileName || 'ZappyFun.apk'}
+                            target="_blank"
+                            rel="noopener noreferrer"
+                            className="min-h-[40px] px-3.5 py-2 rounded-xl bg-[#08090D] hover:bg-[#252832] border border-[#292C35] text-xs font-semibold text-white flex items-center justify-center gap-1.5 whitespace-nowrap"
+                          >
+                            <Download className="w-3.5 h-3.5 text-[#FFC400]" />
+                            <span>Test Link</span>
+                          </a>
+                        )}
+                      </div>
+                      <p className="text-[11px] text-[#747784]">
+                        Google Drive share links and Dropbox links are automatically converted into instant direct-download URLs on save.
+                      </p>
+                    </div>
+
+                    <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3.5 pt-1">
+                      <div>
+                        <label className="block text-xs font-semibold text-[#A7A9B4] mb-1">
+                          App Name
+                        </label>
+                        <input
+                          type="text"
+                          value={apkDraft.appName}
+                          onChange={(e) =>
+                            setApkDraft((prev) => ({
+                              ...prev,
+                              appName: e.target.value,
+                            }))
+                          }
+                          placeholder="ZappyFun Android"
+                          className="w-full px-3 py-2 rounded-xl bg-[#08090D] border border-[#292C35] text-xs sm:text-sm text-white focus:outline-none focus:border-[#FFC400]"
+                        />
+                      </div>
+
+                      <div>
+                        <label className="block text-xs font-semibold text-[#A7A9B4] mb-1">
+                          Version
+                        </label>
+                        <input
+                          type="text"
+                          value={apkDraft.version}
+                          onChange={(e) =>
+                            setApkDraft((prev) => ({
+                              ...prev,
+                              version: e.target.value,
+                            }))
+                          }
+                          placeholder="1.0.0"
+                          className="w-full px-3 py-2 rounded-xl bg-[#08090D] border border-[#292C35] text-xs sm:text-sm text-white font-mono-tabular focus:outline-none focus:border-[#FFC400]"
+                        />
+                      </div>
+
+                      <div>
+                        <label className="block text-xs font-semibold text-[#A7A9B4] mb-1">
+                          File Size
+                        </label>
+                        <input
+                          type="text"
+                          value={apkDraft.fileSizeMb}
+                          onChange={(e) =>
+                            setApkDraft((prev) => ({
+                              ...prev,
+                              fileSizeMb: e.target.value,
+                            }))
+                          }
+                          placeholder="e.g. 18.5 MB"
+                          className="w-full px-3 py-2 rounded-xl bg-[#08090D] border border-[#292C35] text-xs sm:text-sm text-white font-mono-tabular focus:outline-none focus:border-[#FFC400]"
+                        />
+                      </div>
+
+                      <div>
+                        <label className="block text-xs font-semibold text-[#A7A9B4] mb-1">
+                          Min Android
+                        </label>
+                        <input
+                          type="text"
+                          value={apkDraft.minAndroid}
+                          onChange={(e) =>
+                            setApkDraft((prev) => ({
+                              ...prev,
+                              minAndroid: e.target.value,
+                            }))
+                          }
+                          placeholder="Android 8.0+"
+                          className="w-full px-3 py-2 rounded-xl bg-[#08090D] border border-[#292C35] text-xs sm:text-sm text-white focus:outline-none focus:border-[#FFC400]"
+                        />
+                      </div>
+                    </div>
+
+                    <div className="grid grid-cols-1 sm:grid-cols-2 gap-3.5">
+                      <div>
+                        <label className="block text-xs font-semibold text-[#A7A9B4] mb-1">
+                          Download File Name
+                        </label>
+                        <input
+                          type="text"
+                          value={apkDraft.fileName}
+                          onChange={(e) =>
+                            setApkDraft((prev) => ({
+                              ...prev,
+                              fileName: e.target.value,
+                            }))
+                          }
+                          placeholder="ZappyFun-v1.0.0.apk"
+                          className="w-full px-3 py-2 rounded-xl bg-[#08090D] border border-[#292C35] text-xs sm:text-sm text-white font-mono-tabular focus:outline-none focus:border-[#FFC400]"
+                        />
+                      </div>
+
+                      <div className="flex items-end justify-end">
+                        {apkDraft.apkUrl && (
+                          <button
+                            type="button"
+                            onClick={() =>
+                              setApkDraft((prev) => ({
+                                ...prev,
+                                enabled: false,
+                                apkUrl: '',
+                                fileSizeMb: '',
+                              }))
+                            }
+                            className="min-h-[38px] px-3.5 py-2 rounded-xl bg-red-500/10 hover:bg-red-500/20 border border-red-500/30 text-xs font-semibold text-red-300 flex items-center gap-1.5 cursor-pointer"
+                          >
+                            <Trash2 className="w-3.5 h-3.5" />
+                            <span>Clear APK Link</span>
+                          </button>
+                        )}
+                      </div>
+                    </div>
+
+                    <div>
+                      <label className="block text-xs font-semibold text-[#A7A9B4] mb-1">
+                        Release Notes (What&apos;s New)
+                      </label>
+                      <textarea
+                        rows={4}
+                        value={apkDraft.releaseNotes}
+                        onChange={(e) =>
+                          setApkDraft((prev) => ({
+                            ...prev,
+                            releaseNotes: e.target.value,
+                          }))
+                        }
+                        placeholder="Describe what is new in this Android build..."
                         className="w-full p-3.5 rounded-xl bg-[#08090D] border border-[#292C35] text-xs sm:text-sm text-white leading-relaxed focus:outline-none focus:border-[#FFC400]"
                       />
                     </div>

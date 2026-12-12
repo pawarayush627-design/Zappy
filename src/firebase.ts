@@ -33,6 +33,7 @@ import {
   Firestore,
 } from 'firebase/firestore';
 import firebaseConfig from '../firebase-applet-config.json';
+import { allowAuthPopupWindow } from './utils/popupGuard';
 
 // User's Dedicated Firebase Project (zappyfun)
 export const ZAPPYFUN_FIREBASE_CONFIG = {
@@ -59,11 +60,20 @@ function createResilientFirestore(
   databaseId: string
 ): Firestore {
   try {
+    const isBrowser = typeof window !== 'undefined';
     return initializeFirestore(
       targetApp,
-      {
-        experimentalAutoDetectLongPolling: true,
-      },
+      isBrowser
+        ? {
+            experimentalForceLongPolling: true,
+            experimentalLongPollingOptions: {
+              timeoutSeconds: 20,
+            },
+            ignoreUndefinedProperties: true,
+          }
+        : {
+            ignoreUndefinedProperties: true,
+          },
       databaseId
     );
   } catch {
@@ -177,7 +187,9 @@ async function testConnection() {
     }
   }
 }
-testConnection();
+if (typeof window !== 'undefined') {
+  void testConnection();
+}
 
 // Purge any legacy credential bridge entries from localStorage so passwords are never persisted in browser storage
 if (typeof window !== 'undefined') {
@@ -609,6 +621,7 @@ export async function signInWithGoogle(): Promise<UserCredential> {
   });
 
   try {
+    allowAuthPopupWindow();
     return await signInWithPopup(auth, googleProvider);
   } catch (popupErr: unknown) {
     const errorObj = popupErr as { code?: string; message?: string };
@@ -664,6 +677,7 @@ export async function handleGithubRedirectResult(): Promise<UserCredential | nul
  * Fallback popup-based GitHub sign-in (e.g. for desktop or sandboxed iframe environments).
  */
 export async function signInWithGithubPopup(): Promise<UserCredential> {
+  allowAuthPopupWindow();
   return signInWithPopup(auth, githubProvider);
 }
 
@@ -675,6 +689,7 @@ export async function signInWithGithubPopup(): Promise<UserCredential> {
  */
 export async function signInWithGithub(): Promise<UserCredential | void> {
   try {
+    allowAuthPopupWindow();
     return await signInWithPopup(auth, githubProvider);
   } catch (popupErr: unknown) {
     const errorObj = popupErr as { code?: string; message?: string };

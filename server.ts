@@ -962,7 +962,7 @@ async function startServer() {
     res.setHeader('Permissions-Policy', 'camera=(), microphone=(), geolocation=()');
     res.setHeader('Access-Control-Allow-Origin', '*');
     res.setHeader('Access-Control-Allow-Methods', 'GET, POST, PUT, PATCH, DELETE, OPTIONS');
-    res.setHeader('Access-Control-Allow-Headers', 'Content-Type, Authorization, x-admin-email');
+    res.setHeader('Access-Control-Allow-Headers', 'Content-Type, Authorization, x-admin-email, x-apk-filename');
     if (req.method === 'OPTIONS') {
       res.status(204).end();
       return;
@@ -2740,6 +2740,97 @@ async function startServer() {
       res.json({ success: false });
     }
   });
+
+  /**
+   * Serve uploaded Android APK builds from /public/downloads with proper APK MIME headers
+   */
+  const downloadsDir = path.join(process.cwd(), 'public', 'downloads');
+  app.use(
+    '/downloads',
+    express.static(downloadsDir, {
+      setHeaders: (res, filePath) => {
+        if (filePath.toLowerCase().endsWith('.apk')) {
+          res.setHeader('Content-Type', 'application/vnd.android.package-archive');
+          res.setHeader(
+            'Content-Disposition',
+            `attachment; filename="${path.basename(filePath)}"`
+          );
+          res.setHeader('Cache-Control', 'no-cache');
+        }
+      },
+    })
+  );
+
+  /**
+   * POST /api/admin/upload-apk
+   * Uploads an Android .apk build to /public/downloads/zappyfun-app.apk (Admin Bearer Auth required).
+   */
+  app.post(
+    '/api/admin/upload-apk',
+    express.raw({
+      type: ['application/vnd.android.package-archive', 'application/octet-stream'],
+      limit: '150mb',
+    }),
+    async (req, res) => {
+      try {
+        const authCheck = await verifyAdminRequest(req);
+        if (!authCheck.authorized) {
+          res.status(authCheck.statusCode).json({
+            error: authCheck.error || 'Forbidden: Admin access required.',
+          });
+          return;
+        }
+
+        const fileBuffer = req.body;
+        if (!Buffer.isBuffer(fileBuffer) || fileBuffer.length < 128) {
+          res.status(400).json({
+            error: 'Please select a valid Android .apk file to upload.',
+          });
+          return;
+        }
+
+        // Validate APK ZIP archive magic header (PK\x03\x04)
+        if (
+          fileBuffer[0] !== 0x50 ||
+          fileBuffer[1] !== 0x4b ||
+          fileBuffer[2] !== 0x03 ||
+          fileBuffer[3] !== 0x04
+        ) {
+          res.status(400).json({
+            error: 'Invalid APK file format. Please upload a valid Android .apk package.',
+          });
+          return;
+        }
+
+        const rawHeaderName = String(req.headers['x-apk-filename'] || 'ZappyFun.apk').trim();
+        const safeBase = rawHeaderName
+          .replace(/[^a-zA-Z0-9._-]/g, '-')
+          .replace(/\.apk$/i, '')
+          .slice(0, 80) || 'ZappyFun';
+        const safeFileName = `${safeBase}.apk`;
+
+        fs.mkdirSync(downloadsDir, { recursive: true });
+        const targetPath = path.join(downloadsDir, 'zappyfun-app.apk');
+        fs.writeFileSync(targetPath, fileBuffer);
+
+        const sizeMb = `${(fileBuffer.length / (1024 * 1024)).toFixed(1)} MB`;
+        res.json({
+          success: true,
+          apkUrl: '/downloads/zappyfun-app.apk',
+          fileName: safeFileName,
+          fileSizeMb: sizeMb,
+          bytes: fileBuffer.length,
+        });
+      } catch (err) {
+        res.status(500).json({
+          error:
+            err instanceof Error
+              ? err.message
+              : 'Failed to save uploaded APK file.',
+        });
+      }
+    }
+  );
 
   if (process.env.NODE_ENV !== 'production') {
     const vite = await createViteServer({

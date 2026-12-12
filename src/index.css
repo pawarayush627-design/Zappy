@@ -270,6 +270,12 @@ textarea:focus-visible {
   padding-bottom: env(safe-area-inset-bottom, 0px);
 }
 
+/* Prevent Chromium/WebKit white/black screen flash on cross-origin iframes embedded in dark-mode pages */
+.vidly-iframe {
+  color-scheme: light;
+  background-color: transparent;
+}
+
 /* Native Video Player Subtitle Sizing */
 .zappy-sub-sm video::cue {
   font-size: 0.85rem;

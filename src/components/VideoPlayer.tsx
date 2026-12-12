@@ -91,7 +91,7 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
   onPlaybackProgress,
   onWatchProgress,
 }) => {
-  const [isLoading, setIsLoading] = useState(true);
+  const [iframeLoaded, setIframeLoaded] = useState(false);
 
   const tmdbId = useMemo(() => extractValidTmdbId(item), [item]);
   const embedUrl = useMemo(
@@ -101,15 +101,18 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
 
   const combinedReloadKey = `${tmdbId}-${reloadKey}`;
 
+  // Brief pre-connect veil only until iframe document connects (never throttles iframe with opacity-0)
   useEffect(() => {
     if (!embedUrl) {
-      setIsLoading(false);
+      setIframeLoaded(true);
       return;
     }
-    setIsLoading(true);
+
+    setIframeLoaded(false);
     const safetyTimer = window.setTimeout(() => {
-      setIsLoading(false);
-    }, 3500);
+      setIframeLoaded(true);
+    }, 1800);
+
     return () => window.clearTimeout(safetyTimer);
   }, [embedUrl, combinedReloadKey]);
 
@@ -151,38 +154,66 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
   ]);
 
   return (
-    <div className="relative w-full aspect-video max-h-[76vh] bg-black overflow-hidden rounded-none">
+    <div className="relative w-full aspect-video max-h-[76vh] bg-[#050609] overflow-hidden rounded-none">
       {embedUrl ? (
         <>
+          {/* Layer 0: Movie backdrop & subtle loader behind the transparent iframe (visible while Vidly resolves stream) */}
+          <div
+            aria-hidden="true"
+            className="pointer-events-none absolute inset-0 z-0 flex flex-col items-center justify-center bg-[#050609]"
+          >
+            {item.backdropUrl && (
+              <img
+                src={item.backdropUrl}
+                alt=""
+                referrerPolicy="no-referrer"
+                className="absolute inset-0 w-full h-full object-cover opacity-35"
+              />
+            )}
+            <div className="absolute inset-0 bg-gradient-to-t from-[#050609] via-[#050609]/60 to-[#050609]/75" />
+            <div className="relative z-10 flex flex-col items-center gap-3 px-6 text-center">
+              <div className="w-10 h-10 rounded-full border-2 border-[#FFB800]/25 border-t-[#FFB800] animate-spin" />
+              <p className="text-xs sm:text-sm font-semibold text-white/90 tracking-wide">
+                Loading {item.title}...
+              </p>
+            </div>
+          </div>
+
+          {/* Layer 1: Always-active eager transparent Vidly iframe */}
           <iframe
             key={combinedReloadKey}
             src={embedUrl}
             title={item.title}
-            onLoad={() => setIsLoading(false)}
+            loading="eager"
+            onLoad={() => setIframeLoaded(true)}
             allowFullScreen
             allow="autoplay; fullscreen; encrypted-media; picture-in-picture; accelerometer; gyroscope"
-            referrerPolicy="origin"
-            className="absolute inset-0 w-full h-full border-0 bg-black"
+            className="vidly-iframe absolute inset-0 z-10 w-full h-full border-0"
           />
 
-          {isLoading && (
-            <div className="pointer-events-none absolute inset-0 z-20 flex flex-col items-center justify-center bg-[#08090D]/90 transition-opacity duration-300">
-              {item.backdropUrl && (
-                <img
-                  src={item.backdropUrl}
-                  alt=""
-                  referrerPolicy="no-referrer"
-                  className="absolute inset-0 w-full h-full object-cover opacity-20 blur-sm"
-                />
-              )}
-              <div className="relative z-10 flex flex-col items-center gap-3 px-6 text-center">
-                <div className="w-10 h-10 rounded-full border-2 border-[#FFB800]/25 border-t-[#FFB800] animate-spin" />
-                <p className="text-xs sm:text-sm font-semibold text-white/90 tracking-wide">
-                  Loading {item.title}...
-                </p>
-              </div>
+          {/* Layer 2: Short non-blocking pre-connect cover to hide any sub-second initial white navigation flash */}
+          <div
+            aria-hidden={iframeLoaded}
+            className={`pointer-events-none absolute inset-0 z-20 flex flex-col items-center justify-center bg-[#050609] transition-opacity duration-300 ${
+              iframeLoaded ? 'opacity-0' : 'opacity-100'
+            }`}
+          >
+            {item.backdropUrl && (
+              <img
+                src={item.backdropUrl}
+                alt=""
+                referrerPolicy="no-referrer"
+                className="absolute inset-0 w-full h-full object-cover opacity-35"
+              />
+            )}
+            <div className="absolute inset-0 bg-gradient-to-t from-[#050609] via-[#050609]/60 to-[#050609]/75" />
+            <div className="relative z-10 flex flex-col items-center gap-3 px-6 text-center">
+              <div className="w-10 h-10 rounded-full border-2 border-[#FFB800]/25 border-t-[#FFB800] animate-spin" />
+              <p className="text-xs sm:text-sm font-semibold text-white/90 tracking-wide">
+                Loading {item.title}...
+              </p>
             </div>
-          )}
+          </div>
         </>
       ) : (
         <div className="absolute inset-0 flex flex-col items-center justify-center p-6 text-center bg-[#0B0C11]">
